@@ -8,6 +8,7 @@ The code the Airsplice tools share: [Player](https://github.com/airsplice/player
 
 | Crate | What it is |
 |---|---|
+| `airsplice-dmx` | Art-Net and sACN (E1.31) DMX packets: building them (Lighting sends) and reading them (Player and the system test receive), with the ports, the sACN multicast group and the choice between sACN sources. No sockets. |
 | `airsplice-file` | Reads and writes `.airsplice` files, the one file a show's tools share. Each tool reads and writes its own section and leaves the others as they were. |
 | `airsplice-fixture` | Lighting fixture types (DMX, OSC, MIDI, Philips Hue), the patch, looks, and importers for Open Fixture Library and GDTF files. |
 | `airsplice-memory` | Keeps an app from holding several times the memory it uses: large blocks go straight back to the system, and a save hands back what it took. |
@@ -42,6 +43,7 @@ out beside the tool and tell Cargo to use it, in the tool's
 
 ```toml
 [patch."https://github.com/airsplice/common"]
+airsplice-dmx = { path = "../common/crates/dmx" }
 airsplice-file = { path = "../common/crates/file" }
 airsplice-omt = { path = "../common/crates/omt" }
 ```

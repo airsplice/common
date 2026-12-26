@@ -1,0 +1,7 @@
+[package]
+name = "airsplice-dmx"
+version = "0.1.0"
+edition = "2024"
+description = "Art-Net and sACN (E1.31) DMX packets: building and reading them, with no sockets"
+license = "Apache-2.0"
+publish = false
