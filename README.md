@@ -12,7 +12,9 @@ The code the Airsplice tools share: [Player](https://github.com/airsplice/player
 | `airsplice-file` | Reads and writes `.airsplice` files, the one file a show's tools share. Each tool reads and writes its own section and leaves the others as they were. |
 | `airsplice-fixture` | Lighting fixture types (DMX, OSC, MIDI, Philips Hue), the patch, looks, and importers for Open Fixture Library and GDTF files. |
 | `airsplice-memory` | Keeps an app from holding several times the memory it uses: large blocks go straight back to the system, and a save hands back what it took. |
+| `airsplice-midi` | MIDI in and out through CoreMIDI, the ALSA sequencer and WinMM: every input listened to, outputs by name, a virtual source. |
 | `airsplice-omt` | OMT (Open Media Transport): sending, receiving, discovery and the VMX codec. |
+| `airsplice-remote` | Remote control messages: OSC read and written, MIDI Show Control read and written from text. |
 | `airsplice-syphon` | Syphon on macOS without the Syphon framework: a server and a client. |
 | `airsplice-spout` | A Spout 2 sender on Windows. |
 | `airsplice-ui` | What the apps' windows share, on GPUI: the palette, the icons, the small components, and covering a screen with an output. |

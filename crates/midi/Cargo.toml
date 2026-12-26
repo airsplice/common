@@ -1,0 +1,27 @@
+[package]
+name = "airsplice-midi"
+version = "0.1.0"
+edition = "2024"
+description = "MIDI in and out through each OS's own MIDI service, as the Airsplice tools use it"
+license = "Apache-2.0"
+publish = false
+
+# Not midir, the usual MIDI crate: it wants an older alsa than the one cpal
+# links in Player on Linux, and a newer core-foundation than GPUI's on
+# macOS. So each OS is talked to directly.
+[dependencies]
+log = "0.4"
+
+# The ALSA sequencer: the alsa crate cpal already links in Player.
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.11"
+
+# CoreMIDI (0.8: 0.9 needs a newer core-foundation than GPUI's), and the
+# MIDI thread's run loop, so CoreMIDI notices new sources.
+[target.'cfg(target_os = "macos")'.dependencies]
+coremidi = "0.8"
+core-foundation-sys = "0.8"
+
+# WinMM.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_Media_Audio"] }

@@ -1,0 +1,11 @@
+[package]
+name = "airsplice-remote"
+version = "0.1.0"
+edition = "2024"
+description = "OSC and MIDI Show Control messages, read and written as the Airsplice tools do"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# OSC, as Player and Graphics have always read it.
+rosc = "0.11.4"
