@@ -27,6 +27,10 @@ pub mod library;
 pub mod ofl;
 mod unzip;
 
+/// Keys of a file this version does not know, kept so that reading a type
+/// and writing it back loses nothing a newer version put there.
+pub type Other = std::collections::BTreeMap<String, serde_json::Value>;
+
 /// A kind of fixture.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FixtureType {
@@ -37,6 +41,8 @@ pub struct FixtureType {
     pub manufacturer: String,
     pub model: String,
     pub modes: Vec<Mode>,
+    #[serde(flatten)]
+    pub other: Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,15 +50,32 @@ pub struct Mode {
     pub name: String,
     pub protocol: Protocol,
     pub controls: Vec<Control>,
+    #[serde(flatten)]
+    pub other: Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Dmx,
     Osc,
     Midi,
     Hue,
+}
+
+/// One of `all` by the name it is written with, or an error that says the
+/// file is probably from a newer version, which is what a name this
+/// version does not have nearly always means.
+fn by_name<'de, T: Copy + Serialize, D: serde::Deserializer<'de>>(d: D, all: &[T], what: &str) -> Result<T, D::Error> {
+    let name = String::deserialize(d)?;
+    let written = |t: &T| serde_json::to_value(t).ok().and_then(|v| v.as_str().map(str::to_owned));
+    all.iter().copied().find(|t| written(t).as_deref() == Some(name.as_str())).ok_or_else(|| serde::de::Error::custom(format!("\"{name}\" is not a {what} this version knows; the file may have been written by a newer version")))
+}
+
+impl<'de> Deserialize<'de> for Protocol {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        by_name(d, &[Protocol::Dmx, Protocol::Osc, Protocol::Midi, Protocol::Hue], "protocol")
+    }
 }
 
 impl Protocol {
@@ -84,6 +107,9 @@ pub struct Control {
     /// What parts of its travel do, in steps ("Strobe slow to fast").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<Range>,
+    /// After `address`, which takes its own key first.
+    #[serde(flatten)]
+    pub other: Other,
 }
 
 /// Where a control is, in its mode's protocol.
@@ -120,11 +146,19 @@ pub struct Range {
     pub from: u32,
     pub to: u32,
     pub label: String,
+    #[serde(flatten)]
+    pub other: Other,
+}
+
+impl Range {
+    pub fn new(from: u32, to: u32, label: impl Into<String>) -> Range {
+        Range { from, to, label: label.into(), other: Other::new() }
+    }
 }
 
 /// What a control does, for choosing how to show it and for finding the
 /// same thing on different fixtures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Attribute {
     Intensity,
@@ -167,6 +201,12 @@ pub enum Attribute {
     MediaControl,
     Volume,
     Other,
+}
+
+impl<'de> Deserialize<'de> for Attribute {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        by_name(d, &Attribute::ALL, "kind of control")
+    }
 }
 
 impl Attribute {
@@ -258,7 +298,7 @@ impl Attribute {
 impl Control {
     /// A DMX control on `channels`.
     pub fn dmx(name: &str, attribute: Attribute, channels: Vec<u16>) -> Self {
-        Self { name: name.into(), attribute, address: Address::Dmx(channels), default: 0, ranges: Vec::new() }
+        Self { name: name.into(), attribute, address: Address::Dmx(channels), default: 0, ranges: Vec::new(), other: Other::new() }
     }
 
     /// Its highest step: 255 for an 8-bit channel, 65535 for 16 bit.
@@ -519,9 +559,45 @@ impl Mode {
 mod tests {
     use super::*;
 
+    #[test]
+    fn keys_this_version_does_not_know_are_kept_at_every_level() {
+        let file = serde_json::json!({
+            "key": "own/1", "manufacturer": "Acme", "model": "Spot", "weight": "12 kg",
+            "modes": [{
+                "name": "Basic", "protocol": "dmx", "beam": {"angle": 12},
+                "controls": [{
+                    "name": "Dimmer", "attribute": "intensity", "dmx": [1], "default": 0, "curve": "square",
+                    "ranges": [{"from": 0, "to": 255, "label": "Dim", "icon": "sun"}]
+                }]
+            }]
+        });
+        let t: FixtureType = serde_json::from_value(file.clone()).unwrap();
+        let c = &t.modes[0].controls[0];
+        assert_eq!(c.address, Address::Dmx(vec![1]), "a control's own address is not one of the unknown keys");
+        assert_eq!(c.other.keys().collect::<Vec<_>>(), ["curve"]);
+        assert_eq!((t.other["weight"].as_str(), t.modes[0].other["beam"]["angle"].as_u64(), c.ranges[0].other["icon"].as_str()), (Some("12 kg"), Some(12), Some("sun")));
+        assert_eq!(serde_json::to_value(&t).unwrap(), file, "written back as it was read");
+        // A type with nothing unknown writes nothing extra.
+        let plain = serde_json::to_value(Control::dmx("Dimmer", Attribute::Intensity, vec![1])).unwrap();
+        assert_eq!(plain, serde_json::json!({"name": "Dimmer", "attribute": "intensity", "dmx": [1], "default": 0}));
+    }
+
+    #[test]
+    fn a_name_from_a_newer_version_says_so() {
+        let control = |attribute: &str| serde_json::from_value::<Control>(serde_json::json!({"name": "X", "attribute": attribute, "dmx": [1]}));
+        assert_eq!(control("gobo-rotation").unwrap().attribute, Attribute::GoboRotation);
+        let e = control("laser").unwrap_err().to_string();
+        assert!(e.contains("\"laser\"") && e.contains("newer version"), "{e}");
+        let e = serde_json::from_value::<Mode>(serde_json::json!({"name": "M", "protocol": "dali", "controls": []})).unwrap_err().to_string();
+        assert!(e.contains("\"dali\"") && e.contains("newer version"), "{e}");
+        for a in Attribute::ALL {
+            assert_eq!(serde_json::from_value::<Attribute>(serde_json::to_value(a).unwrap()).unwrap(), a);
+        }
+    }
+
     fn par() -> FixtureType {
         let mut strobe = Control::dmx("Strobe", Attribute::Shutter, vec![6]);
-        strobe.ranges = vec![Range { from: 0, to: 9, label: "Open".into() }, Range { from: 10, to: 255, label: "Strobe slow to fast".into() }];
+        strobe.ranges = vec![Range { from: 0, to: 9, label: "Open".into(), other: Other::new() }, Range { from: 10, to: 255, label: "Strobe slow to fast".into(), other: Other::new() }];
         FixtureType {
             key: "own/1".into(),
             manufacturer: "Acme".into(),
@@ -536,7 +612,9 @@ mod tests {
                     Control::dmx("Blue", Attribute::Blue, vec![5]),
                     strobe,
                 ],
+                other: Other::new(),
             }],
+            other: Other::new(),
         }
     }
 
@@ -564,15 +642,17 @@ mod tests {
         let osc = Mode {
             name: "OSC".into(),
             protocol: Protocol::Osc,
-            controls: vec![Control { name: "Output".into(), attribute: Attribute::Fog, address: Address::Osc { path: "/haze".into(), min: 0.0, max: 100.0 }, default: 0, ranges: vec![] }],
+            controls: vec![Control { name: "Output".into(), attribute: Attribute::Fog, address: Address::Osc { path: "/haze".into(), min: 0.0, max: 100.0 }, default: 0, ranges: vec![], other: Other::new() }],
+            other: Other::new(),
         };
         let midi = Mode {
             name: "MIDI".into(),
             protocol: Protocol::Midi,
             controls: vec![
-                Control { name: "Fader".into(), attribute: Attribute::Intensity, address: Address::Midi(Midi::Cc(7)), default: 0, ranges: vec![] },
-                Control { name: "Pad".into(), attribute: Attribute::Effect, address: Address::Midi(Midi::Note(60)), default: 0, ranges: vec![] },
+                Control { name: "Fader".into(), attribute: Attribute::Intensity, address: Address::Midi(Midi::Cc(7)), default: 0, ranges: vec![], other: Other::new() },
+                Control { name: "Pad".into(), attribute: Attribute::Effect, address: Address::Midi(Midi::Note(60)), default: 0, ranges: vec![], other: Other::new() },
             ],
+            other: Other::new(),
         };
         assert_eq!((osc.problem(), midi.problem()), (None, None));
         let mut out = Rendered::default();

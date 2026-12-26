@@ -88,7 +88,7 @@ pub fn convert_description(key: &str, xml: &str) -> Result<(FixtureType, Vec<Str
                 c
             })
             .collect();
-        let mode = Mode { name, protocol: Protocol::Dmx, controls };
+        let mode = Mode { name, protocol: Protocol::Dmx, controls, other: Default::default() };
         match mode.problem() {
             None if !mode.controls.is_empty() => modes.push(mode),
             None => dropped.push(format!("{}: no DMX channels", mode.name)),
@@ -98,7 +98,7 @@ pub fn convert_description(key: &str, xml: &str) -> Result<(FixtureType, Vec<Str
     if modes.is_empty() {
         return Err(dropped.first().cloned().unwrap_or_else(|| "no DMX modes".into()));
     }
-    Ok((FixtureType { key: key.into(), manufacturer, model, modes }, dropped))
+    Ok((FixtureType { key: key.into(), manufacturer, model, modes, other: Default::default() }, dropped))
 }
 
 /// "1,2" as [1, 2]; "None" (a virtual channel) as nothing.
@@ -191,12 +191,12 @@ fn control(ch: Node, offsets: Vec<u16>, wheels: &HashMap<String, Vec<String>>) -
             let slot = s.attribute("WheelSlotIndex").and_then(|v| v.parse::<usize>().ok()).and_then(|i| wheel.and_then(|w| w.get(i.wrapping_sub(1)))).filter(|n| !n.is_empty());
             let label = s.attribute("Name").filter(|n| !n.is_empty()).map(String::from).or(slot.cloned());
             if let Some(label) = label {
-                ranges.insert(sf, Range { from: sf, to: st, label });
+                ranges.insert(sf, Range { from: sf, to: st, label, other: Default::default() });
                 covered |= sf == from;
             }
         }
         if !covered && functions.len() > 1 && !fname.is_empty() {
-            ranges.entry(from).or_insert(Range { from, to, label: fname });
+            ranges.entry(from).or_insert(Range { from, to, label: fname, other: Default::default() });
         }
     }
     c.ranges = ranges.into_values().collect();
@@ -367,7 +367,7 @@ mod tests {
             "the virtual dimmer left out; red once per pixel"
         );
         assert_eq!(m.controls[0].default, 255);
-        assert_eq!(m.controls[1].ranges, vec![Range { from: 0, to: 127, label: "Open".into() }, Range { from: 128, to: 255, label: "Deep blue".into() }]);
+        assert_eq!(m.controls[1].ranges, vec![Range { from: 0, to: 127, label: "Open".into(), other: Default::default() }, Range { from: 128, to: 255, label: "Deep blue".into(), other: Default::default() }]);
         let wide = t.mode("Wide").unwrap();
         assert_eq!((wide.controls[0].steps(), wide.controls[0].default), (65_535, 32_768), "an 8-bit default widened");
         assert_eq!(wide.controls[1].ranges.iter().map(|r| (r.from, r.to, r.label.as_str())).collect::<Vec<_>>(), [(0, 31, "Closed"), (32, 63, "Open"), (64, 255, "Strobe")]);

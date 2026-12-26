@@ -64,7 +64,7 @@ pub fn convert(manufacturer_key: &str, manufacturer: &str, fixture_key: &str, js
         let name = m.get("name").and_then(Value::as_str).unwrap_or("Mode").to_string();
         match channels.mode(&d, m) {
             Ok(controls) => {
-                let mode = Mode { name: name.clone(), protocol: Protocol::Dmx, controls };
+                let mode = Mode { name: name.clone(), protocol: Protocol::Dmx, controls, other: Default::default() };
                 match mode.problem() {
                     None => modes.push(mode),
                     Some(p) => dropped.push(p),
@@ -85,7 +85,7 @@ pub fn convert(manufacturer_key: &str, manufacturer: &str, fixture_key: &str, js
             m.name = format!("{} {n}", m.name);
         }
     }
-    Ok((FixtureType { key: format!("ofl/{manufacturer_key}/{fixture_key}"), manufacturer: manufacturer.into(), model, modes }, dropped))
+    Ok((FixtureType { key: format!("ofl/{manufacturer_key}/{fixture_key}"), manufacturer: manufacturer.into(), model, modes, other: Default::default() }, dropped))
 }
 
 /// A fixture's channels by key: its own, and its template channels for
@@ -380,7 +380,7 @@ fn control(d: &Value, name: &str, ch: &Value, channels: Vec<u16>, fines: usize) 
             .filter_map(|cap| {
                 let r = cap.get("dmxRange")?.as_array()?;
                 let (from, to) = (r.first()?.as_u64()?, r.get(1)?.as_u64()?);
-                Some(Range { from: scale(from, false), to: scale(to, true).max(scale(from, false)), label: describe(d, name, cap) })
+                Some(Range { from: scale(from, false), to: scale(to, true).max(scale(from, false)), label: describe(d, name, cap), other: Default::default() })
             })
             .collect();
     }
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(four.controls[0].address, Address::Dmx(vec![1]), "the fine channel is not in this mode");
         let strobe = &four.controls[2];
         assert_eq!((strobe.attribute, strobe.default), (Attribute::Shutter, 128));
-        assert_eq!(strobe.ranges[1], Range { from: 10, to: 255, label: "Strobe slow to fast".into() });
+        assert_eq!(strobe.ranges[1], Range { from: 10, to: 255, label: "Strobe slow to fast".into(), other: Default::default() });
         assert_eq!(four.controls[3].attribute, Attribute::ColorWheel);
         assert_eq!(four.controls[3].ranges[1].label, "Deep red");
         let six = t.mode("6ch").unwrap();
