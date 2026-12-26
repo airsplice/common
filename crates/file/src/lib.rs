@@ -379,16 +379,58 @@ fn check_version(version: Option<Value>) -> Result<(), Error> {
 /// a file. The temporary file is this write's own, so writers at the same
 /// moment (other tools, or threads) never mix their bytes.
 fn write_text(path: &Path, text: &str) -> Result<(), Error> {
+    write_bytes(path, text.as_bytes())?;
+    Ok(())
+}
+
+/// Write `bytes` to `path` by way of a temporary file beside it that is
+/// this write's own, renamed over `path` once it is whole and on the disk.
+///
+/// The file is synced before the rename: without that a power cut soon
+/// after can leave the new name on a file whose contents never reached the
+/// disk, which is an empty show. On Unix the folder is synced after the
+/// rename, so the rename itself survives one. (Windows has no way to sync
+/// a folder; its rename is journalled.)
+fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    let written = (|| {
+        // `create_new`: the name is this write's own, so a file already
+        // there is not ours to write through (a link left there, say).
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-    })?;
+        return Err(e);
+    }
+    sync_folder_of(path);
     Ok(())
 }
+
+/// Make a rename in `path`'s folder last through a power cut. The file is
+/// already in place and whole, so a failure here is logged nowhere and
+/// fails nothing: some filesystems (network shares) refuse to sync a
+/// folder, and the save has still happened.
+#[cfg(unix)]
+fn sync_folder_of(path: &Path) {
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = std::fs::File::open(folder) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_folder_of(_: &Path) {}
 
 /// Read the top-level section `key` of the file at `path`, or none when
 /// the file has no such section.
@@ -985,6 +1027,31 @@ splice:
         assert!(is_airsplice_file(&path) && is_airsplice_file(Path::new("A.AIRSPLICE")));
         assert!(!dir.join("show.airsplice.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_replaces_the_file_whole_and_a_failed_one_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("airsplice-file-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.airsplice");
+        write_text(&path, "version: 1\n").unwrap();
+        write_text(&path, "version: 1\nplayer: {}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version: 1\nplayer: {}\n");
+        // A name that cannot be replaced (a folder with something in it):
+        // the write fails, and its temporary file goes.
+        let taken = dir.join("taken");
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        assert!(write_text(&taken, "version: 1\n").is_err());
+        // A folder that is not there fails before anything is written.
+        assert!(write_text(&dir.join("missing").join("show.airsplice"), "version: 1\n").is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["show.airsplice", "taken"]);
+        // A bare file name is written in the current folder, whose sync
+        // must not fail the write.
+        sync_folder_of(Path::new("show.airsplice"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Eight writers changing one section each, one after another as
