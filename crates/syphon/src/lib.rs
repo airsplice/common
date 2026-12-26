@@ -7,7 +7,7 @@
 //! is the reference. See `server.rs` for how it works.
 
 #[cfg(target_os = "macos")]
-pub mod ffi;
+mod ffi;
 #[cfg(target_os = "macos")]
 mod client;
 #[cfg(target_os = "macos")]

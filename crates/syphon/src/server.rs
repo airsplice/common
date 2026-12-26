@@ -129,13 +129,18 @@ impl Server {
     /// A server listed under `app_name` in clients.
     pub fn start(app_name: &str) -> Result<Server> {
         let uuid = unsafe {
-            let u = Owned(CFUUIDCreate(null()));
-            let s = Owned(CFUUIDCreateString(null(), u.0));
-            format!("info.v002.Syphon.{}", string(s.0).unwrap_or_default())
+            let u = Owned::new(CFUUIDCreate(null()));
+            let s = Owned::new(CFUUIDCreateString(null(), u.raw()));
+            format!("info.v002.Syphon.{}", string(s.raw()).unwrap_or_default())
         };
         let surfaces = {
             let kind = cfdict(&[(&cfstr("SyphonSurfaceType"), &cfstr("SyphonSurfaceTypeIOSurface"))]);
-            Owned(unsafe { CFArrayCreate(null(), &kind.0, 1, &kCFTypeArrayCallBacks) })
+            if kind.is_null() {
+                bail!("Could not describe the Syphon server");
+            }
+            // SAFETY: an array of one live object, which the array retains;
+            // the result is a new immutable CFArray we own.
+            unsafe { Owned::new(CFArrayCreate(null(), &kind.raw(), 1, &kCFTypeArrayCallBacks)) }
         };
         let description = cfdict(&[
             (&cfstr(VERSION_KEY), &cfnum(0)),
@@ -165,45 +170,54 @@ impl Server {
 /// Post one of Syphon's notifications with this server's description.
 fn notify(shared: &Shared, name: &str) {
     let (name, object) = (cfstr(name), cfstr(&shared.uuid));
-    unsafe { CFNotificationCenterPostNotificationWithOptions(CFNotificationCenterGetDistributedCenter(), name.0, object.0, shared.description.0, DELIVER_IMMEDIATELY_OPTION) }
+    // SAFETY: live objects (the description may be null, which posts none).
+    unsafe { CFNotificationCenterPostNotificationWithOptions(CFNotificationCenterGetDistributedCenter(), name.raw(), object.raw(), shared.description.raw(), DELIVER_IMMEDIATELY_OPTION) }
 }
 
 fn serve(shared: Arc<Shared>, run_loop: Arc<Mutex<Option<Owned>>>, started: std::sync::mpsc::Sender<Result<(), String>>) {
     let info = Arc::as_ptr(&shared) as *mut c_void;
     let name = cfstr(&shared.uuid);
     let mut ctx = MessagePortContext { version: 0, info, retain: None, release: None, copy_description: None };
-    let port = Owned(unsafe { CFMessagePortCreateLocal(null(), name.0, on_message, &mut ctx, null_mut()) });
-    if port.0.is_null() {
+    // SAFETY: `name` is a live CFString and `ctx` is copied by the call.
+    // `info` points into `shared`, which this thread holds until it returns,
+    // after the port is invalidated.
+    let port = unsafe { Owned::new(CFMessagePortCreateLocal(null(), name.raw(), on_message, &mut ctx, null_mut())) };
+    if port.is_null() {
         let _ = started.send(Err("Could not open Syphon's message port".into()));
         return;
     }
     let center = unsafe { CFNotificationCenterGetDistributedCenter() };
     unsafe {
-        let source = Owned(CFMessagePortCreateRunLoopSource(null(), port.0, 0));
+        let source = Owned::new(CFMessagePortCreateRunLoopSource(null(), port.raw(), 0));
         let rl = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(rl, source.0, kCFRunLoopDefaultMode);
+        CFRunLoopAddSource(rl, source.raw(), kCFRunLoopDefaultMode);
+        // The run loop is borrowed: retain it to own a reference.
         CFRetain(rl);
-        *run_loop.lock().unwrap() = Some(Owned(rl));
+        *run_loop.lock().unwrap() = Some(Owned::new(rl));
         // Distributed notifications arrive on the main thread's run loop
         // (the app's), whichever thread asks for them.
         let request = cfstr(ANNOUNCE_REQUEST);
-        CFNotificationCenterAddObserver(center, info, on_announce_request, request.0, null(), SUSPENSION_DELIVER_IMMEDIATELY);
+        CFNotificationCenterAddObserver(center, info, on_announce_request, request.raw(), null(), SUSPENSION_DELIVER_IMMEDIATELY);
     }
     notify(&shared, ANNOUNCE);
     let _ = started.send(Ok(()));
     unsafe { CFRunLoopRun() };
     unsafe {
         CFNotificationCenterRemoveEveryObserver(center, info);
-        CFMessagePortInvalidate(port.0);
+        CFMessagePortInvalidate(port.raw());
     }
 }
 
 extern "C" fn on_announce_request(_: CFRef, observer: *mut c_void, _: CFRef, _: CFRef, _: CFRef) {
+    // SAFETY: `observer` points into the `Arc<Shared>` the serve thread
+    // holds until after it has removed this observer.
     let shared = unsafe { &*(observer as *const Shared) };
     notify(shared, ANNOUNCE);
 }
 
 extern "C" fn on_message(_: CFRef, msgid: i32, data: CFRef, info: *mut c_void) -> CFRef {
+    // SAFETY: `info` points into the `Arc<Shared>` the serve thread holds
+    // until after it has invalidated this port.
     let shared = unsafe { &*(info as *const Shared) };
     let Some(client) = (unsafe { unarchive(data) }) else { return null() };
     let mut clients = shared.clients.lock().unwrap();
@@ -258,14 +272,16 @@ impl Server {
             let props = unsafe {
                 cfdict_raw(&[
                     (kIOSurfaceIsGlobal, kCFBooleanTrue),
-                    (kIOSurfaceWidth, width.0),
-                    (kIOSurfaceHeight, height.0),
-                    (kIOSurfacePixelFormat, format.0),
-                    (kIOSurfaceBytesPerElement, bytes.0),
+                    (kIOSurfaceWidth, width.raw()),
+                    (kIOSurfaceHeight, height.raw()),
+                    (kIOSurfacePixelFormat, format.raw()),
+                    (kIOSurfaceBytesPerElement, bytes.raw()),
                 ])
             };
-            let s = Owned(unsafe { IOSurfaceCreate(props.0) });
-            if s.0.is_null() {
+            // SAFETY: `props` is a live dictionary, or null if it could not
+            // be made, which is checked first.
+            let s = if props.is_null() { props } else { unsafe { Owned::new(IOSurfaceCreate(props.raw())) } };
+            if s.is_null() {
                 log::warn!("Syphon: could not make a {w}x{h} surface");
                 return;
             }
@@ -273,21 +289,31 @@ impl Server {
             changed = true;
         }
         let Some((surface, _, _)) = &self.surface else { return };
+        let surface = surface.raw();
+        // SAFETY: `surface` is a live IOSurface this server made `w` by `h`.
+        // Rows are written only between the lock and the unlock, each `row`
+        // bytes from `src` (long enough, checked above) to a row of the
+        // surface, whose rows are at least `row` long (checked below).
         unsafe {
-            if IOSurfaceLock(surface.0, 0, null_mut()) != 0 {
+            if IOSurfaceLock(surface, 0, null_mut()) != 0 {
                 return;
             }
-            let base = IOSurfaceGetBaseAddress(surface.0);
-            let stride = IOSurfaceGetBytesPerRow(surface.0);
+            let base = IOSurfaceGetBaseAddress(surface);
+            let stride = IOSurfaceGetBytesPerRow(surface);
             let row = w as usize * 4;
+            if base.is_null() || stride < row {
+                IOSurfaceUnlock(surface, 0, null_mut());
+                return;
+            }
             // First row in memory is the bottom of the picture.
             for y in 0..h as usize {
                 let from = &src[(h as usize - 1 - y) * row..][..row];
                 ptr::copy_nonoverlapping(from.as_ptr(), base.add(y * stride), row);
             }
-            IOSurfaceUnlock(surface.0, 0, null_mut());
+            IOSurfaceUnlock(surface, 0, null_mut());
         }
-        let id = unsafe { IOSurfaceGetID(surface.0) };
+        // SAFETY: a live IOSurface.
+        let id = unsafe { IOSurfaceGetID(surface) };
         let mut clients = self.shared.clients.lock().unwrap();
         clients.surface = Some(id);
         for c in clients.map.values() {
@@ -312,7 +338,8 @@ impl Drop for Server {
         drop(clients);
         notify(&self.shared, RETIRE);
         if let Some(rl) = self.run_loop.lock().unwrap().as_ref() {
-            unsafe { CFRunLoopStop(rl.0) };
+            // SAFETY: a live CFRunLoop; stopping it is safe from any thread.
+            unsafe { CFRunLoopStop(rl.raw()) };
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
