@@ -16,7 +16,7 @@
 //! gone (ours gives up after ten seconds of nothing).
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -38,11 +38,42 @@ struct Wants {
     preview: AtomicBool,
 }
 
+impl Wants {
+    fn anything(&self) -> bool {
+        [&self.video, &self.audio, &self.metadata].iter().any(|w| w.load(Ordering::Relaxed))
+    }
+}
+
 struct Connection {
     wants: Arc<Wants>,
     tx: SyncSender<Arc<Vec<u8>>>,
     closed: Arc<AtomicBool>,
 }
+
+/// What one sender allows the network.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Connections at once. A receiver opens two, so this is 32 receivers:
+    /// far more than a show has, and few enough that a peer opening
+    /// connections in a loop costs a known number of threads.
+    connections: usize,
+    /// How long a connection may stay without asking for anything. A
+    /// receiver asks as soon as it connects.
+    subscribe_within: Duration,
+    /// How long a frame may take to arrive once its first byte has.
+    /// Receivers send only short commands, each in one write.
+    frame_within: Duration,
+    /// How long one write may wait for a receiver to take data. One that
+    /// takes nothing for this long is cut off; a receiver that is alive
+    /// connects again (ours within a second).
+    write_within: Duration,
+}
+
+const LIMITS: Limits = Limits { connections: 64, subscribe_within: Duration::from_secs(10), frame_within: Duration::from_secs(5), write_within: Duration::from_secs(5) };
+
+/// How often a connection's reader, waiting for a receiver that has
+/// nothing to say (most never speak again after subscribing), looks up.
+const IDLE_POLL: Duration = Duration::from_secs(1);
 
 /// How long a picture stays up before it is sent again.
 const REPEAT: Duration = Duration::from_secs(1);
@@ -144,6 +175,10 @@ impl Sender {
     /// Listen on the first free port in `ports` as `name` (receivers list
     /// `HOSTNAME (name)`); announce it by DNS-SD when `announce`.
     pub fn start(name: &str, ports: std::ops::RangeInclusive<u16>, announce: bool) -> Result<Sender> {
+        Sender::start_with(name, ports, announce, LIMITS)
+    }
+
+    fn start_with(name: &str, ports: std::ops::RangeInclusive<u16>, announce: bool, limits: Limits) -> Result<Sender> {
         let listener = ports
             .clone()
             .find_map(|p| TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p))).or_else(|_| TcpListener::bind(("0.0.0.0", p))).ok())
@@ -157,11 +192,29 @@ impl Sender {
                 if stopping.load(Ordering::Relaxed) {
                     return;
                 }
-                let Ok(stream) = stream else { continue };
-                if let Some(c) = connect(stream, &conns) {
+                let Ok(stream) = stream else {
+                    // Out of sockets, say: do not spin on it.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                let open = {
                     let mut list = conns.lock().unwrap();
                     list.retain(|c: &Connection| !c.closed.load(Ordering::Relaxed));
-                    list.push(c);
+                    list.len()
+                };
+                if open >= limits.connections {
+                    // Dropped, which closes it. Only this thread adds
+                    // connections, so the count cannot have grown since.
+                    log::warn!("OMT: {open} connections already; one more was refused");
+                    continue;
+                }
+                if let Some(c) = connect(stream, &conns, limits) {
+                    // Its reader may have ended already; it takes this lock
+                    // to remove the connection only after saying so.
+                    let mut list = conns.lock().unwrap();
+                    if !c.closed.load(Ordering::Relaxed) {
+                        list.push(c);
+                    }
                 }
             }
         })?;
@@ -281,14 +334,69 @@ fn register(name: &str, port: u16) -> Result<(mdns_sd::ServiceDaemon, String)> {
     Ok((daemon, full))
 }
 
+/// A connection read with a time limit: reads fail once `until` has passed.
+struct Within<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Within<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let mut stream = self.stream;
+        stream.read(buf)
+    }
+}
+
+/// Read a receiver's commands until it goes, sends something that is not
+/// OMT, or runs out of time: `subscribe_within` to ask for something, and
+/// `frame_within` for each frame once it has begun. A receiver that has
+/// asked for something may then say nothing for as long as it likes.
+fn receive(stream: &TcpStream, wants: &Wants, limits: Limits) {
+    let joined = Instant::now();
+    loop {
+        // Wait for a frame to begin, looking up now and then.
+        if stream.set_read_timeout(Some(IDLE_POLL.min(limits.subscribe_within))).is_err() {
+            return;
+        }
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                if !wants.anything() && joined.elapsed() >= limits.subscribe_within {
+                    log::debug!("OMT: a connection asked for nothing; closed");
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        }
+        let mut until = Instant::now() + limits.frame_within;
+        if !wants.anything() {
+            until = until.min(joined + limits.subscribe_within);
+        }
+        let Some(f) = wire::read_frame(&mut Within { stream, until }) else { return };
+        if f.kind == METADATA {
+            command(wants, &f.data);
+        }
+    }
+}
+
 /// Start a connection's reader and writer.
-fn connect(stream: TcpStream, list: &Arc<Mutex<Vec<Connection>>>) -> Option<Connection> {
+fn connect(stream: TcpStream, list: &Arc<Mutex<Vec<Connection>>>, limits: Limits) -> Option<Connection> {
     let _ = stream.set_nodelay(true);
     let wants = Arc::new(Wants::default());
     let closed = Arc::new(AtomicBool::new(false));
     // A few frames: a receiver that falls further behind loses pictures.
     let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(4);
     let mut writer = stream.try_clone().ok()?;
+    // Without this a receiver that stops reading holds the writer in one
+    // write for ever, even after the sender has gone.
+    let _ = writer.set_write_timeout(Some(limits.write_within));
     let done = closed.clone();
     std::thread::Builder::new()
         .name("omt-send".into())
@@ -306,12 +414,8 @@ fn connect(stream: TcpStream, list: &Arc<Mutex<Vec<Connection>>>) -> Option<Conn
     std::thread::Builder::new()
         .name("omt-receive".into())
         .spawn(move || {
-            let mut reader = stream;
-            while let Some(f) = wire::read_frame(&mut reader) {
-                if f.kind == METADATA {
-                    command(&w, &f.data);
-                }
-            }
+            let reader = stream;
+            receive(&reader, &w, limits);
             done.store(true, Ordering::Relaxed);
             // The receiver has gone: let go of its queue now, not at the
             // next picture or connection, so its writer ends (and the
@@ -468,5 +572,114 @@ mod tests {
         // And again, for as long as it stays up.
         let third = wire::read_frame(&mut first).expect("the still, a third time");
         assert_eq!(third.data, sent.data);
+    }
+
+    const QUICK: Limits = Limits { connections: 4, subscribe_within: Duration::from_millis(300), frame_within: Duration::from_millis(300), write_within: Duration::from_millis(300) };
+
+    fn open_connections(sender: &Sender) -> usize {
+        sender.connections.lock().unwrap().iter().filter(|c| !c.closed.load(Ordering::Relaxed)).count()
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether the sender closed `rx` within `within`: the end of the
+    /// stream or a reset, not just silence.
+    fn closed_within(rx: &mut TcpStream, within: Duration) -> bool {
+        rx.set_read_timeout(Some(within)).unwrap();
+        match rx.read(&mut [0u8; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
+    }
+
+    #[test]
+    fn connections_past_the_limit_are_refused() {
+        let sender = Sender::start_with("Test", 46840..=46859, false, QUICK).unwrap();
+        let mut kept: Vec<TcpStream> = (0..QUICK.connections)
+            .map(|_| {
+                let mut rx = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+                rx.write_all(&wire::command(wire::SUBSCRIBE_AUDIO)).unwrap();
+                rx
+            })
+            .collect();
+        wait_for("the first four are taken", || open_connections(&sender) == QUICK.connections);
+        for _ in 0..3 {
+            let mut extra = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+            let _ = extra.write_all(&wire::command(wire::SUBSCRIBE_AUDIO));
+            assert!(closed_within(&mut extra, Duration::from_secs(5)), "one past the limit was kept");
+        }
+        assert_eq!(open_connections(&sender), QUICK.connections);
+        // Those inside the limit were not touched.
+        assert!(!closed_within(&mut kept[0], Duration::from_millis(100)));
+        // When one leaves there is room again.
+        drop(kept.pop());
+        wait_for("the one that left is let go", || open_connections(&sender) == QUICK.connections - 1);
+        let mut next = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        next.write_all(&wire::command(wire::SUBSCRIBE_AUDIO)).unwrap();
+        wait_for("room for another", || open_connections(&sender) == QUICK.connections);
+        assert!(!closed_within(&mut next, Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_connection_that_asks_for_nothing_is_closed_and_a_quiet_receiver_is_not() {
+        let sender = Sender::start_with("Test", 46860..=46879, false, QUICK).unwrap();
+        let mut silent = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        // A receiver whose source has no sound: it subscribes and then
+        // neither side has anything to say.
+        let mut quiet = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        quiet.write_all(&wire::command(wire::SUBSCRIBE_AUDIO)).unwrap();
+        // Something that is not a subscription does not count as asking.
+        let mut chatty = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        chatty.write_all(&wire::command(wire::PREVIEW_OFF)).unwrap();
+        let begun = Instant::now();
+        assert!(closed_within(&mut silent, Duration::from_secs(5)), "a silent connection was kept");
+        assert!(begun.elapsed() >= QUICK.subscribe_within - Duration::from_millis(50), "closed before its time was up");
+        assert!(closed_within(&mut chatty, Duration::from_secs(5)), "a connection that never subscribed was kept");
+        // Several times the limit later the receiver is still connected.
+        assert!(!closed_within(&mut quiet, QUICK.subscribe_within * 4), "a subscribed receiver was closed for saying nothing");
+        wait_for("only the receiver is left", || sender.connections.lock().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn a_frame_that_stops_half_way_closes_its_connection() {
+        let sender = Sender::start_with("Test", 46880..=46899, false, QUICK).unwrap();
+        let mut rx = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        rx.write_all(&wire::command(wire::SUBSCRIBE_AUDIO)).unwrap();
+        wait_for("it is taken", || open_connections(&sender) == 1);
+        // A header that promises the largest frame there is, and no more.
+        let mut header = Vec::new();
+        wire::header(&mut header, METADATA, 0, wire::MAX_DATA);
+        rx.write_all(&header).unwrap();
+        assert!(closed_within(&mut rx, Duration::from_secs(5)), "kept waiting for the rest of a frame");
+        wait_for("it is let go", || sender.connections.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_receiver_that_stops_reading_is_cut_off() {
+        let mut sender = Sender::start_with("Test", 46900..=46919, false, QUICK).unwrap();
+        let mut rx = TcpStream::connect(("127.0.0.1", sender.port())).unwrap();
+        rx.write_all(&wire::command(wire::SUBSCRIBE_VIDEO)).unwrap();
+        wait_for("it is taken", || sender.wanted(whole));
+        // Noise, so frames are large and the socket's buffers fill.
+        let mut seed = 1u32;
+        let bgra: Vec<u8> = (0..640 * 360 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !sender.connections.lock().unwrap().is_empty() {
+            sender.picture(Image::opaque(640, 360, &bgra), 30.0, Instant::now());
+            assert!(Instant::now() < deadline, "a receiver that reads nothing was kept");
+        }
+        drop(rx);
     }
 }

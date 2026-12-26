@@ -29,6 +29,9 @@ pub const PREVIEW_OFF: &str = r#"<OMTSettings Preview="false" />"#;
 /// The largest frame either side reads.
 pub const MAX_DATA: usize = 10 * 1024 * 1024;
 
+/// The most that is allocated for a frame before any of it has arrived.
+const FIRST_ALLOCATION: usize = 64 * 1024;
+
 /// A frame header: version 1, type, timestamp, no per-frame metadata, and
 /// the length of what follows.
 pub fn header(out: &mut Vec<u8>, kind: u8, ticks: i64, len: usize) {
@@ -58,8 +61,14 @@ pub fn read_frame(r: &mut impl Read) -> Option<Frame> {
     if !(0..=MAX_DATA as i32).contains(&len) {
         return None;
     }
-    let mut data = vec![0u8; len as usize];
-    r.read_exact(&mut data).ok()?;
+    let len = len as usize;
+    // The length is the other side's word. Memory is taken as the bytes
+    // arrive, not all at once for a frame that may never come.
+    let mut data = Vec::with_capacity(len.min(FIRST_ALLOCATION));
+    r.take(len as u64).read_to_end(&mut data).ok()?;
+    if data.len() != len {
+        return None;
+    }
     let metadata = (u16::from_le_bytes(h[10..12].try_into().unwrap()) as usize).min(data.len());
     Some(Frame { kind: h[1], ticks: i64::from_le_bytes(h[2..10].try_into().unwrap()), metadata, data })
 }
@@ -206,6 +215,33 @@ mod tests {
         let a = audio_frame(5, 48000, &[0.25, -0.5, 0.75, -1.0]);
         let (rate, stereo) = parse_audio(&read_frame(&mut &a[..]).unwrap()).unwrap();
         assert_eq!((rate, stereo), (48000, vec![0.25, -0.5, 0.75, -1.0]));
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_first_allocation_arrives_whole_or_not_at_all() {
+        let payload: Vec<u8> = (0..FIRST_ALLOCATION * 3 + 7).map(|i| i as u8).collect();
+        let mut f = Vec::new();
+        header(&mut f, METADATA, 9, payload.len());
+        f.extend_from_slice(&payload);
+        // In small pieces, as a network delivers it.
+        struct Dribble<'a>(&'a [u8]);
+        impl Read for Dribble<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.0.len()).min(1000);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let frame = read_frame(&mut Dribble(&f)).unwrap();
+        assert_eq!((frame.kind, frame.ticks), (METADATA, 9));
+        assert!(frame.data == payload);
+        // The same frame cut short is no frame.
+        assert!(read_frame(&mut Dribble(&f[..f.len() - 1])).is_none());
+        // A header promising the largest frame, and nothing after it.
+        let mut promise = Vec::new();
+        header(&mut promise, METADATA, 0, MAX_DATA);
+        assert!(read_frame(&mut &promise[..]).is_none());
     }
 
     #[test]
