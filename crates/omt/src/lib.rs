@@ -48,8 +48,15 @@ fn computer_name() -> Option<String> {
 /// The name receivers list for a source called `name`: `HOSTNAME (name)`,
 /// the hostname upper case, at most 63 characters.
 pub fn source_name(name: &str) -> String {
-    let full = format!("{} ({name})", host().to_uppercase());
-    full.chars().take(63).collect()
+    named(&host(), name)
+}
+
+/// A long hostname is cut short to make room, so the source's own name is
+/// always there to tell one source on a computer from the next.
+fn named(host: &str, name: &str) -> String {
+    let room = 63usize.saturating_sub(name.chars().count() + 3).max(1);
+    let host: String = host.to_uppercase().chars().take(room).collect();
+    format!("{host} ({name})").chars().take(63).collect()
 }
 
 #[cfg(test)]
@@ -61,5 +68,14 @@ mod tests {
         let n = source_name("Airsplice Player");
         assert!(n.ends_with(" (Airsplice Player)") && n.len() <= 63);
         assert_eq!(n, n.to_uppercase().replace("(AIRSPLICE PLAYER)", "(Airsplice Player)"));
+    }
+
+    #[test]
+    fn a_long_hostname_leaves_room_for_the_source() {
+        // What a hosted macOS runner is called.
+        let n = named("sjc22-bt162-d1302db0-8fb9-4d79-b3b1-0f2a6c1e9d44-runner", "Airsplice Player");
+        assert_eq!(n, "SJC22-BT162-D1302DB0-8FB9-4D79-B3B1-0F2A6C1E (Airsplice Player)");
+        assert_eq!(n.chars().count(), 63);
+        assert_eq!(named("mac", "Airsplice Player"), "MAC (Airsplice Player)");
     }
 }

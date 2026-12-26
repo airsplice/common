@@ -22,6 +22,13 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # What ALSA, GPUI and the tools' other libraries link against.
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libfreetype-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev libvulkan-dev
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test

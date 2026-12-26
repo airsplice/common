@@ -1,0 +1,3 @@
+# Tests read the READMEs as written here; a checkout on Windows must not
+# give them other line endings.
+* text=auto eol=lf
