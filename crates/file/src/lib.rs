@@ -237,41 +237,9 @@ pub struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Drop for Lock {
     /// A save is over when its lock is let go, and that is when what it
-    /// took is handed back (see [`give_back_memory`]).
+    /// took is handed back (see [`airsplice_memory::give_back_memory`]).
     fn drop(&mut self) {
-        give_back_memory();
-    }
-}
-
-/// Hand memory that has been freed back to the system.
-///
-/// A save reads the whole show, changes it and writes it out, on whichever
-/// background thread it is given. On Linux each thread that allocates has
-/// a heap of its own in glibc, and a heap keeps what is freed into it: so
-/// one background thread after another grows by a save's worth and stays
-/// that size, and a tool that saves now and then holds more memory with
-/// every thread a save has landed on. This trims every heap. macOS's
-/// allocator keeps freed memory to hand in much the same way, and is
-/// asked to let go of it. Elsewhere this does nothing.
-pub fn give_back_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: glibc's own call to release free memory; it takes any
-        // value and may be called from any thread.
-        unsafe { malloc_trim(0) };
-    }
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-        }
-        // SAFETY: the system allocator's own call to release what it is
-        // keeping free: no zone means every zone, a goal of 0 as much as
-        // there is, and it may be called from any thread.
-        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        airsplice_memory::give_back_memory();
     }
 }
 

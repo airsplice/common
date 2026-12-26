@@ -2,9 +2,9 @@
 # takes the ones it needs from this repository by tag (see the README).
 [workspace]
 resolver = "3"
-members = ["crates/file", "crates/fixture", "crates/omt", "crates/spout", "crates/syphon"]
-# A patched copy of someone else's crate, for the tools to patch in. It is
-# not built here: nothing in this workspace uses it.
+members = ["crates/file", "crates/fixture", "crates/memory", "crates/omt", "crates/spout", "crates/syphon", "crates/ui"]
+# A patched copy of someone else's crate, for the tools to patch in, and
+# patched in here too: GPUI, which airsplice-ui is built on, uses it.
 exclude = ["vendor"]
 
 [profile.dev.package."*"]
@@ -13,3 +13,7 @@ opt-level = 3
 
 [profile.dev.package.airsplice-omt]
 opt-level = 3
+
+[patch.crates-io]
+# See vendor/xattr/PATCHED.md.
+xattr = { path = "vendor/xattr" }

@@ -7,6 +7,8 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+# A save hands back the memory it took when its lock is let go.
+airsplice-memory = { path = "../memory" }
 serde = { version = "1.0.229", features = ["derive"] }
 # A maintained fork of serde_yaml, which is no longer maintained.
 serde_norway = "0.9.42"

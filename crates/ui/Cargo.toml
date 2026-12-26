@@ -1,0 +1,20 @@
+[package]
+name = "airsplice-ui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The palette, icons and small components the Airsplice apps share"
+
+[dependencies]
+anyhow = "1"
+gpui = "0.2.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# An output window's native window, to place it over the menu bar.
+objc2 = "0.6"
+objc2-core-foundation = "0.3.2"
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+# The SVG parser GPUI renders icons with, to check every icon parses.
+usvg = "0.45"

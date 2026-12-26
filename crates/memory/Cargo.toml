@@ -1,0 +1,6 @@
+[package]
+name = "airsplice-memory"
+version = "0.1.0"
+edition = "2024"
+description = "How the Airsplice apps take memory from the system and give it back"
+license = "Apache-2.0"
