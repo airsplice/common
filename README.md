@@ -1,0 +1,68 @@
+# Airsplice common
+
+The code the Airsplice tools share: [Player](https://github.com/airsplice/player),
+[Graphics](https://github.com/airsplice/graphics),
+[Lighting](https://github.com/airsplice/lighting),
+[Display](https://github.com/airsplice/display) and the
+[system test](https://github.com/airsplice/system-test).
+
+| Crate | What it is |
+|---|---|
+| `airsplice-file` | Reads and writes `.airsplice` files, the one file a show's tools share. Each tool reads and writes its own section and leaves the others as they were. |
+| `airsplice-fixture` | Lighting fixture types (DMX, OSC, MIDI, Philips Hue), the patch, looks, and importers for Open Fixture Library and GDTF files. |
+| `airsplice-omt` | OMT (Open Media Transport): sending, receiving, discovery and the VMX codec. |
+| `airsplice-syphon` | Syphon on macOS without the Syphon framework: a server and a client. |
+| `airsplice-spout` | A Spout 2 sender on Windows. |
+
+`vendor/xattr` is a patched copy of someone else's crate that every tool
+with a window needs on Linux; `vendor/xattr/PATCHED.md` says why.
+
+## Using a crate
+
+A tool names the crate and a tag of this repository:
+
+```toml
+[dependencies]
+airsplice-file = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+
+[patch.crates-io]
+xattr = { git = "https://github.com/airsplice/common", tag = "v0.1.0" }
+```
+
+Every crate a tool takes from here should name the same tag, so they are
+built from one commit.
+
+## Changing a crate and a tool together
+
+To try a change here in a tool before it is tagged, check this repository
+out beside the tool and tell Cargo to use it, in the tool's
+`.cargo/config.toml` (which is not committed):
+
+```toml
+[patch."https://github.com/airsplice/common"]
+airsplice-file = { path = "../common/crates/file" }
+airsplice-omt = { path = "../common/crates/omt" }
+```
+
+Then, once the change is merged here:
+
+1. Tag it: `git tag v0.1.1 && git push origin v0.1.1`.
+2. In each tool that wants it, change the tag in `Cargo.toml` and run
+   `cargo update -p airsplice-file` (or whichever crates it takes).
+
+A change that breaks a tool's use of a crate takes a new minor version
+(`v0.2.0`); one that does not takes a new patch version.
+
+## Building and testing
+
+```
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Syphon's code only builds on macOS and Spout's only on Windows; elsewhere
+those crates are empty.
+
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`.

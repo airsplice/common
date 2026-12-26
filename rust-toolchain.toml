@@ -1,0 +1,6 @@
+# One Rust version for local builds and CI, the same as the tools pin, so a
+# newer clippy cannot fail here what passed there. Bump it here and in each
+# tool together, and fix what the new clippy reports.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy"]
