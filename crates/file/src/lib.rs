@@ -45,6 +45,10 @@
 //! if another tool never lets go, the save fails with [`Error::Busy`]
 //! instead of hanging.
 
+/// This crate's README, which holds a whole show as every tool reads it.
+/// For the tools' tests, which open their part of that show.
+pub const README: &str = include_str!("../README.md");
+
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

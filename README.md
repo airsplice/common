@@ -53,6 +53,18 @@ Then, once the change is merged here:
 A change that breaks a tool's use of a crate takes a new minor version
 (`v0.2.0`); one that does not takes a new patch version.
 
+## The fixture library
+
+```sh
+cargo run -p airsplice-fixture --example ofl            # download and convert
+cargo run -p airsplice-fixture --example ofl -- --from download.ofl
+```
+
+downloads the Open Fixture Library (or reads a downloaded bundle) and
+converts it into `crates/fixture/library/ofl.json.z`, the fixture types
+Lighting ships with; it reports any mode it could not convert. The same
+download always gives the same file.
+
 ## Building and testing
 
 ```
