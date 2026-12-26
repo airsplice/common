@@ -254,7 +254,9 @@ impl Client {
                 CFRetain(current);
                 *rl.lock().unwrap() = Some(Owned::new(current));
             }
-            let joined = send(&server, ADD_FOR_INFO, archive_string(&name).as_deref()) && send(&server, ADD_FOR_FRAMES, archive_string(&name).as_deref());
+            // A server that does not take the request in time has not added
+            // us, so that is a failure too.
+            let joined = send(&server, ADD_FOR_INFO, archive_string(&name).as_deref()) == Sent::Yes && send(&server, ADD_FOR_FRAMES, archive_string(&name).as_deref()) == Sent::Yes;
             let _ = started_tx.send(joined);
             if joined {
                 unsafe { CFRunLoopRun() };
@@ -265,7 +267,7 @@ impl Client {
         })?;
         if !started_rx.recv().unwrap_or(false) {
             let _ = thread.join();
-            bail!("The Syphon server is gone");
+            bail!("The Syphon server is gone or not answering");
         }
         Ok(Client { server: uuid.to_string(), port_name, run_loop, thread: Some(thread) })
     }

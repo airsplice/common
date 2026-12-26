@@ -106,8 +106,8 @@ mod macos {
         until(&rx, "the announce again", |h| *h == Heard::Announce(uuid.clone()));
 
         // Join as clients do, then a frame.
-        assert!(send(&uuid, ADD_FOR_INFO, archive_string(name).as_deref()));
-        assert!(send(&uuid, ADD_FOR_FRAMES, archive_string(name).as_deref()));
+        assert_eq!(send(&uuid, ADD_FOR_INFO, archive_string(name).as_deref()), Sent::Yes);
+        assert_eq!(send(&uuid, ADD_FOR_FRAMES, archive_string(name).as_deref()), Sent::Yes);
         server.publish(8, 4, &red_over_blue(8, 4));
         let Heard::Message(_, Some(id)) = until(&rx, "the surface", |h| matches!(h, Heard::Message(SURFACE_ID, _))) else { unreachable!() };
         until(&rx, "a new frame", |h| *h == Heard::Message(NEW_FRAME, None));

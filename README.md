@@ -81,6 +81,15 @@ cargo test --workspace
 Syphon's code only builds on macOS and Spout's only on Windows; elsewhere
 those crates are empty.
 
+## Syphon's time limits
+
+`Server::start` gives an error if the server has not opened its port and
+announced itself within 2 seconds. A message to a client waits 1 second at
+most for the client to take it. A client that misses that skips the frame
+and stays connected; a new surface (a change of size) is offered again
+until it takes it. Stopping a server can take up to 2 seconds for each
+client that is not taking messages.
+
 ## License
 
 Apache-2.0. See `LICENSE` and `NOTICE`.

@@ -104,7 +104,6 @@ pub const UTF8: u32 = 0x0800_0100;
 pub const NUMBER_SINT64: isize = 4;
 pub const DELIVER_IMMEDIATELY_OPTION: usize = 1;
 pub const SUSPENSION_DELIVER_IMMEDIATELY: isize = 4;
-pub const PORT_IS_INVALID: i32 = -3;
 pub const BGRA: u32 = 0x4247_5241;
 
 /// A CoreFoundation object we own, released when dropped. It may be null
@@ -270,25 +269,47 @@ pub fn archive_number(n: u32) -> Option<Vec<u8>> {
     unsafe { archive(n.0 as *mut AnyObject) }
 }
 
-/// Send `msgid` with `payload` to the port named `to`. False when the port
-/// is gone.
-pub fn send(to: &str, msgid: i32, payload: Option<&[u8]>) -> bool {
+/// How long a message to another process may wait for room in its port's
+/// queue. A port that is being served takes a message at once; this is
+/// how long one that is not can hold up its sender's thread, and so how
+/// long stopping a server or a client can take for each stuck peer.
+pub const SEND_TIMEOUT: f64 = 1.0;
+const SEND_TIMED_OUT: i32 = -1;
+
+/// What became of a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Queued on the other side's port.
+    Yes,
+    /// The port is there but took nothing within [`SEND_TIMEOUT`]: the
+    /// message is lost and the other side may still be alive.
+    TimedOut,
+    /// There is no such port, or it has been closed.
+    Gone,
+}
+
+/// Send `msgid` with `payload` to the port named `to`.
+pub fn send(to: &str, msgid: i32, payload: Option<&[u8]>) -> Sent {
     let name = cfstr(to);
     if name.is_null() {
-        return false;
+        return Sent::Gone;
     }
     // SAFETY: `name` is a live CFString. The result is a CFMessagePort we
     // own, or null when no port has that name.
     let port = unsafe { Owned::new(CFMessagePortCreateRemote(null(), name.0)) };
     if port.is_null() {
-        return false;
+        return Sent::Gone;
     }
     // SAFETY: the pointer and length are those of `p`, which is copied into
     // a new immutable CFData we own.
     let data = payload.map(|p| unsafe { Owned::new(CFDataCreate(null(), p.as_ptr(), p.len() as isize)) });
     // SAFETY: `port` is live and `data` is null or live. No reply is asked
     // for (null reply mode), so the null return pointer is never written.
-    let result = unsafe { CFMessagePortSendRequest(port.0, msgid, data.as_ref().map_or(null(), |d| d.0), 60.0, 0.0, null(), null_mut()) };
-    result != PORT_IS_INVALID
+    let result = unsafe { CFMessagePortSendRequest(port.0, msgid, data.as_ref().map_or(null(), |d| d.0), SEND_TIMEOUT, 0.0, null(), null_mut()) };
+    match result {
+        0 => Sent::Yes,
+        SEND_TIMED_OUT => Sent::TimedOut,
+        // Invalid, or a transport error: either way it cannot be reached.
+        _ => Sent::Gone,
+    }
 }
-
