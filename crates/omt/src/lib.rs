@@ -25,14 +25,24 @@ pub const SERVICE: &str = "_omt._tcp.local.";
 
 /// The hostname as OMT shows it: without its domain.
 pub fn host() -> String {
-    let mut buf = [0u8; 256];
-    let name = if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).into_owned()
-    } else {
-        "AIRSPLICE".into()
-    };
+    let name = computer_name().filter(|n| !n.is_empty()).unwrap_or_else(|| "AIRSPLICE".into());
     name.split('.').next().unwrap_or("AIRSPLICE").to_string()
+}
+
+#[cfg(unix)]
+fn computer_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+/// Windows gives every process its computer's name.
+#[cfg(not(unix))]
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
 }
 
 /// The name receivers list for a source called `name`: `HOSTNAME (name)`,
