@@ -305,6 +305,20 @@ mod imp {
         shared: Box<Shared>,
     }
 
+    // SAFETY: what keeps `Device` from being `Send` by itself is raw
+    // pointers: the `HMIDIIN` and each header's `lpData`. Neither ties it
+    // to a thread. A WinMM input handle belongs to the process, and the
+    // `midiIn` calls made with it here (stop, reset, unprepare, close) may
+    // come from any thread; none is made from the driver's callback, which
+    // is the one place WinMM forbids them. `lpData` points into a buffer in
+    // `_buffers`, a heap allocation that moves with the `Device` without
+    // changing address, as do the boxed headers and `shared` the driver
+    // holds addresses of. `Shared` is reached from the driver's thread
+    // through a shared reference only, and is `Sync` (an `Arc` of a `Send +
+    // Sync` closure, a `Mutex`, an atomic). So a `Device` may be moved to,
+    // and dropped on, another thread. It is not `Sync`, and need not be.
+    unsafe impl Send for Device {}
+
     impl Drop for Device {
         fn drop(&mut self) {
             self.shared.closing.store(true, Ordering::SeqCst);
@@ -390,8 +404,13 @@ mod imp {
         on: Handler,
     }
 
-    // The handles are only used from the thread that owns this.
-    unsafe impl Send for Inputs {}
+    // `Inputs` is `Send` because its fields are: asserted, so that a field
+    // added later that is not cannot go unnoticed behind a blanket impl.
+    const _: fn() = || {
+        fn is_send<T: Send>() {}
+        is_send::<Inputs>();
+    };
+
 
     impl Inputs {
         pub fn new(_: Names, messages: Messages, on: Handler) -> Result<Self, String> {
