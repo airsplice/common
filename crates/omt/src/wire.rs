@@ -13,12 +13,12 @@ use std::io::Read;
 pub const VIDEO: u8 = 2;
 pub const AUDIO: u8 = 4;
 pub const METADATA: u8 = 1;
-pub const VMX1: u32 = u32::from_le_bytes(*b"VMX1");
-pub const FPA1: u32 = u32::from_le_bytes(*b"FPA1");
+pub(crate) const VMX1: u32 = u32::from_le_bytes(*b"VMX1");
+pub(crate) const FPA1: u32 = u32::from_le_bytes(*b"FPA1");
 pub const PREVIEW_FLAG: i32 = 8;
 /// The VMX frame has an alpha plane.
 pub const ALPHA_FLAG: i32 = 2;
-pub const BT709: i32 = 709;
+pub(crate) const BT709: i32 = 709;
 
 pub const SUBSCRIBE_VIDEO: &str = r#"<OMTSubscribe Video="true" />"#;
 pub const SUBSCRIBE_AUDIO: &str = r#"<OMTSubscribe Audio="true" />"#;
@@ -27,14 +27,14 @@ pub const PREVIEW_ON: &str = r#"<OMTSettings Preview="true" />"#;
 pub const PREVIEW_OFF: &str = r#"<OMTSettings Preview="false" />"#;
 
 /// The largest frame either side reads.
-pub const MAX_DATA: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_DATA: usize = 10 * 1024 * 1024;
 
 /// The most that is allocated for a frame before any of it has arrived.
 const FIRST_ALLOCATION: usize = 64 * 1024;
 
 /// A frame header: version 1, type, timestamp, no per-frame metadata, and
 /// the length of what follows.
-pub fn header(out: &mut Vec<u8>, kind: u8, ticks: i64, len: usize) {
+pub(crate) fn header(out: &mut Vec<u8>, kind: u8, ticks: i64, len: usize) {
     out.push(1);
     out.push(kind);
     out.extend_from_slice(&ticks.to_le_bytes());
@@ -83,7 +83,7 @@ pub fn command(text: &str) -> Vec<u8> {
 
 /// A frame rate as OMT's numerator and denominator: the closest standard
 /// rate (30 is 30, not 29.97), else whole frames per second.
-pub fn frame_rate(fps: f64) -> (i32, i32) {
+pub(crate) fn frame_rate(fps: f64) -> (i32, i32) {
     let known = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)];
     known
         .into_iter()
@@ -96,7 +96,7 @@ pub fn frame_rate(fps: f64) -> (i32, i32) {
 
 /// A video frame: headers then `payload` (the whole VMX frame, or its
 /// preview prefix).
-pub fn video_frame(ticks: i64, (w, h): (usize, usize), fps: f64, flags: i32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn video_frame(ticks: i64, (w, h): (usize, usize), fps: f64, flags: i32, payload: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(48 + payload.len());
     header(&mut f, VIDEO, ticks, 32 + payload.len());
     let (n, d) = frame_rate(fps);
@@ -112,7 +112,7 @@ pub fn video_frame(ticks: i64, (w, h): (usize, usize), fps: f64, flags: i32, pay
 
 /// An audio frame from interleaved stereo: both channels present, as float
 /// planes.
-pub fn audio_frame(ticks: i64, rate: u32, stereo: &[f32]) -> Vec<u8> {
+pub(crate) fn audio_frame(ticks: i64, rate: u32, stereo: &[f32]) -> Vec<u8> {
     let samples = stereo.len() / 2;
     let mut f = Vec::with_capacity(40 + samples * 8);
     header(&mut f, AUDIO, ticks, 24 + samples * 8);

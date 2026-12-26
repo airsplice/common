@@ -39,7 +39,7 @@ const MATRIX: [u32; 64] = [
     27, 29, 35, 38, 46, 56, 69, 83,
 ];
 
-pub const ZIGZAG: [usize; 64] = [
+pub(crate) const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29,
     22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
@@ -50,7 +50,7 @@ const START_QUALITY: u32 = 80;
 const MAX_QUALITY: u32 = 98;
 
 /// Frames larger than this are dropped by receivers.
-pub const MAX_FRAME: usize = 10 * 1024 * 1024 - 64;
+pub(crate) const MAX_FRAME: usize = 10 * 1024 * 1024 - 64;
 
 /// A picture as planes: Y at full width, Cb and Cr at half, 4:2:2.
 pub struct Planes {
@@ -242,7 +242,7 @@ impl Encoder {
 
 /// An MSB-first bit writer.
 #[derive(Default)]
-pub struct Bits {
+pub(crate) struct Bits {
     /// Whole bytes written so far, then room to write into.
     bytes: Vec<u8>,
     len: usize,
@@ -258,7 +258,7 @@ impl Bits {
 
     /// Write the low `count` (at most 32) bits of `value`.
     #[inline(always)]
-    pub fn put(&mut self, value: u64, count: u32) {
+    pub(crate) fn put(&mut self, value: u64, count: u32) {
         debug_assert!(count <= 32);
         self.acc = (self.acc << count) | (value & ((1u64 << count) - 1));
         self.n += count;
@@ -277,7 +277,7 @@ impl Bits {
 
     /// Exp-Golomb: `k + 1` in `2 floor(log2(k + 1)) + 1` bits.
     #[inline(always)]
-    pub fn ue(&mut self, k: u32) {
+    pub(crate) fn ue(&mut self, k: u32) {
         let v = k as u64 + 1;
         let len = 64 - v.leading_zeros();
         if len <= 16 {
@@ -322,13 +322,13 @@ impl Bits {
     }
 
     /// Pad with zeros to a whole byte.
-    pub fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         if self.n > 0 {
             self.put(0, 8 - self.n);
         }
     }
 
-    pub fn into_bytes(mut self) -> Vec<u8> {
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
         self.align();
         self.bytes.truncate(self.len);
         self.bytes
@@ -336,7 +336,7 @@ impl Bits {
 }
 
 /// The signed mapping: 0, -1, 1, -2, 2 to 0, 1, 2, 3, 4.
-pub fn mag_sign(v: i32) -> u32 {
+pub(crate) fn mag_sign(v: i32) -> u32 {
     if v >= 0 { (v as u32) * 2 } else { (-(v as i64) * 2 - 1) as u32 }
 }
 

@@ -6,12 +6,18 @@
 //!
 //! - Discovery: DNS-SD `_omt._tcp`, sources named `HOSTNAME (Source)`.
 //!   Receivers can also connect to `omt://host:port` directly.
-//! - TCP, senders on the first free port from 6400. See [`wire`] for the
-//!   frames and [`sender`] / [`receiver`] for the two ends.
+//! - TCP, senders on the first free port from 6400. `wire.rs` has the
+//!   frames; `sender.rs` and `receiver.rs` are the two ends.
+//!
+//! What is public is what the tools use: [`Sender`] and [`Image`],
+//! [`Receiver`] and [`Received`], [`Discovery`] and [`Source`], the
+//! pictures' planes and their conversions in [`vmx`], and in [`wire`]
+//! just enough to stand in for a receiver in a test. How frames are packed
+//! and how VMX codes them are the crate's own business.
 
-pub mod discovery;
-pub mod receiver;
-pub mod sender;
+mod discovery;
+mod receiver;
+mod sender;
 pub mod vmx;
 pub mod wire;
 
@@ -21,10 +27,10 @@ pub use sender::{Image, Sender};
 
 /// The ports senders listen on, first free one taken.
 pub const PORTS: std::ops::RangeInclusive<u16> = 6400..=6600;
-pub const SERVICE: &str = "_omt._tcp.local.";
+pub(crate) const SERVICE: &str = "_omt._tcp.local.";
 
 /// The hostname as OMT shows it: without its domain.
-pub fn host() -> String {
+pub(crate) fn host() -> String {
     let name = computer_name().filter(|n| !n.is_empty()).unwrap_or_else(|| "AIRSPLICE".into());
     name.split('.').next().unwrap_or("AIRSPLICE").to_string()
 }
