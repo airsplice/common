@@ -52,8 +52,12 @@ pub fn convert_description(key: &str, xml: &str) -> Result<(FixtureType, Vec<Str
                 Some(refs) => {
                     for (ref_name, at) in refs {
                         let mut c = base.clone();
-                        c.address = super::Address::Dmx(offsets.iter().map(|o| o + at - 1).collect());
-                        controls.push((offsets[0] + at - 1, c, ref_name.clone()));
+                        // Offsets are the file's: one that is 0, or a sum
+                        // past what a channel number holds, stops at the
+                        // end and is refused with the mode below.
+                        let moved = |o: &u16| o.saturating_add(*at).saturating_sub(1);
+                        c.address = super::Address::Dmx(offsets.iter().map(moved).collect());
+                        controls.push((moved(&offsets[0]), c, ref_name.clone()));
                     }
                 }
                 None => controls.push((offsets[0], base, geometry.to_string())),
@@ -107,11 +111,19 @@ fn parse_offsets(s: &str) -> Option<Vec<u16>> {
 /// `bytes` bytes.
 fn dmx_value(s: &str, bytes: usize) -> Option<u32> {
     let (v, from) = match s.split_once('/') {
-        Some((v, b)) => (v.trim().parse::<u64>().ok()?, b.trim().parse::<usize>().ok()?),
+        Some((v, b)) => (v.trim().parse::<u64>().ok()?, b.trim().parse::<u32>().ok()?),
         None => (s.trim().parse::<u64>().ok()?, 1),
     };
+    // A control is one to three bytes; the file's own byte count is any
+    // number at all, so the shifts are checked.
+    let bytes = bytes.clamp(1, 3) as u32;
     let max = (1u64 << (8 * bytes)) - 1;
-    let shifted = if bytes >= from { v << (8 * (bytes - from)) } else { v >> (8 * (from - bytes)) };
+    let shifted = if bytes >= from {
+        // Up by at most 24 bits: a value too large to move is past `max`.
+        v.saturating_mul(1u64 << (8 * (bytes - from)))
+    } else {
+        (from - bytes).checked_mul(8).and_then(|by| v.checked_shr(by)).unwrap_or(0)
+    };
     Some(shifted.min(max) as u32)
 }
 
@@ -374,10 +386,38 @@ mod tests {
     }
 
     #[test]
+    fn offsets_that_cannot_be_are_refused_not_summed() {
+        // A channel at offset 0 on geometry repeated at offset 0, and one
+        // repeated past the last channel number there is.
+        let xml = |channel: &str, reference: &str| {
+            format!(
+                r#"<GDTF><FixtureType Name="Bar" Manufacturer="Acme">
+                <Geometries><Geometry Name="Base"><GeometryReference Geometry="Pixel" Name="Pixel 1"><Break DMXBreak="1" DMXOffset="{reference}"/></GeometryReference></Geometry></Geometries>
+                <DMXModes><DMXMode Name="Standard"><DMXChannels>
+                  <DMXChannel Offset="{channel}" Geometry="Pixel"><LogicalChannel Attribute="ColorAdd_R"/></DMXChannel>
+                </DMXChannels></DMXMode></DMXModes></FixtureType></GDTF>"#
+            )
+        };
+        for (channel, reference) in [("0", "0"), ("65535", "65535"), ("2,65535", "7")] {
+            let converted = convert_description("gdtf/bar", &xml(channel, reference));
+            assert!(converted.is_err() || converted.is_ok_and(|(t, dropped)| t.modes.is_empty() || !dropped.is_empty()), "{channel} at {reference} was taken as a channel");
+        }
+        // The same file with numbers a fixture has is read.
+        let (t, dropped) = convert_description("gdtf/bar", &xml("1", "4")).unwrap();
+        assert_eq!((t.modes[0].controls[0].address.clone(), dropped), (Address::Dmx(vec![4]), vec![]));
+    }
+
+    #[test]
     fn values_and_names() {
         assert_eq!(dmx_value("128/1", 2), Some(32768));
         assert_eq!(dmx_value("65535/2", 1), Some(255));
         assert_eq!(dmx_value("12", 1), Some(12));
+        // Byte counts and values no fixture has.
+        assert_eq!(dmx_value("255/0", 1), Some(255));
+        assert_eq!(dmx_value("255/100", 2), Some(0));
+        assert_eq!(dmx_value("255/4294967295", 1), Some(0));
+        assert_eq!(dmx_value("18446744073709551615/1", 3), Some(16_777_215));
+        assert_eq!(dmx_value("18446744073709551615/9", 1), Some(0));
         assert_eq!(attribute("Gobo1PosRotate"), Attribute::GoboRotation);
         assert_eq!(attribute("Color2"), Attribute::ColorWheel);
         assert_eq!(attribute("ColorSub_M"), Attribute::Magenta);

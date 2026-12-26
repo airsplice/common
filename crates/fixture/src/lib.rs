@@ -433,6 +433,21 @@ pub enum Destination {
     Hue { bridge: String, light: String },
 }
 
+impl Destination {
+    /// Why nothing can be sent there, if nothing can: a show file may hold
+    /// any numbers, and a tool checks what it read before it does sums
+    /// with it. A fixture that runs past slot 512 is not a problem here:
+    /// [`Mode::render`] leaves out what does not fit.
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Destination::Dmx { universe: 0, .. } => Some("Universe 0: universes count from 1".into()),
+            Destination::Dmx { address, .. } if !(1..=512).contains(address) => Some(format!("Address {address}: addresses are 1 to 512")),
+            Destination::Midi { channel, .. } if !(1..=16).contains(channel) => Some(format!("MIDI channel {channel}: channels are 1 to 16")),
+            _ => None,
+        }
+    }
+}
+
 /// What a fixture's levels come to on the wire.
 #[derive(Debug, Default, PartialEq)]
 pub struct Rendered {
@@ -457,10 +472,14 @@ impl Mode {
             let step = c.step(level);
             match (&c.address, at) {
                 (Address::Dmx(channels), Destination::Dmx { universe, address }) => {
-                    let n = channels.len();
-                    for (i, ch) in channels.iter().enumerate() {
-                        let slot = *address as usize + *ch as usize - 2;
-                        if slot < 512 {
+                    // These numbers come from files. An address or channel
+                    // of 0 is before the universe, and a control has three
+                    // bytes at most: what does not fit is not sent, and
+                    // nothing here can go below zero or shift too far.
+                    let n = channels.len().min(3);
+                    for (i, ch) in channels.iter().take(n).enumerate() {
+                        let slot = (*address as usize + *ch as usize).checked_sub(2).filter(|slot| *address >= 1 && *ch >= 1 && *slot < 512);
+                        if let Some(slot) = slot {
                             out.dmx.push((*universe, slot, (step >> (8 * (n - 1 - i))) as u8));
                         }
                     }
@@ -471,12 +490,16 @@ impl Mode {
                 }
                 (Address::Midi(msg), Destination::Midi { port, channel }) => {
                     let ch = channel.saturating_sub(1).min(15);
+                    // A data byte with its top bit set would be read as
+                    // the start of another message: a number past 127
+                    // from a file is cut to seven bits.
+                    let data = |v: u32| (v & 0x7f) as u8;
                     let bytes = match msg {
-                        Midi::Cc(n) => vec![0xb0 | ch, *n, step as u8],
-                        Midi::Note(n) if step == 0 => vec![0x80 | ch, *n, 0],
-                        Midi::Note(n) => vec![0x90 | ch, *n, step as u8],
-                        Midi::Program => vec![0xc0 | ch, step as u8],
-                        Midi::Pitch => vec![0xe0 | ch, (step & 0x7f) as u8, (step >> 7) as u8],
+                        Midi::Cc(n) => vec![0xb0 | ch, n & 0x7f, data(step)],
+                        Midi::Note(n) if step == 0 => vec![0x80 | ch, n & 0x7f, 0],
+                        Midi::Note(n) => vec![0x90 | ch, n & 0x7f, data(step)],
+                        Midi::Program => vec![0xc0 | ch, data(step)],
+                        Midi::Pitch => vec![0xe0 | ch, data(step), data(step >> 7)],
                     };
                     out.midi.push((port.clone(), bytes));
                 }
@@ -568,6 +591,55 @@ mod tests {
         t.modes[0].controls[1].address = Address::Dmx(vec![3]);
         t.modes[0].controls[4].ranges[1].to = 300;
         assert!(t.problem().unwrap().contains("outside 0 to 255"));
+    }
+
+    #[test]
+    fn numbers_from_a_file_that_make_no_sense_send_nothing_and_do_not_panic() {
+        // As a file can hold them: nothing here went through `problem`.
+        let mode: Mode = serde_json::from_str(
+            r#"{"name": "Bad", "protocol": "dmx", "controls": [
+                {"name": "Zero", "attribute": "red", "dmx": [0]},
+                {"name": "Far", "attribute": "green", "dmx": [65535, 600]},
+                {"name": "Wide", "attribute": "blue", "dmx": [1, 2, 3, 4, 5], "default": 4294967295}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(mode.footprint(), 65535);
+        let full = |_: &Control| 1.0;
+        // Address 0 with channel 1 would be the slot before the first.
+        let mut out = Rendered::default();
+        mode.render(&Destination::Dmx { universe: 0, address: 0 }, full, &mut out);
+        assert_eq!(out.dmx, vec![], "an address of 0 is nowhere");
+        // From address 1: channel 0 is nowhere, channels past 512 are
+        // left out, and a control is three bytes at most.
+        let mut out = Rendered::default();
+        mode.render(&Destination::Dmx { universe: 1, address: 1 }, full, &mut out);
+        assert_eq!(out.dmx, vec![(1, 0, 255), (1, 1, 255), (1, 2, 255)]);
+        let mut out = Rendered::default();
+        mode.render(&Destination::Dmx { universe: 1, address: 65535 }, full, &mut out);
+        assert_eq!(out.dmx, vec![]);
+        // A default past the control's travel is its top, not more.
+        assert_eq!(mode.controls[2].default_level(), 1.0);
+        assert!(mode.problem().is_some());
+
+        // MIDI numbers past 127 stay data bytes, on a channel that exists.
+        let midi: Mode = serde_json::from_str(r#"{"name": "Bad", "protocol": "midi", "controls": [{"name": "Fader", "attribute": "intensity", "midi": {"cc": 200}}, {"name": "Pad", "attribute": "effect", "midi": {"note": 255}}]}"#).unwrap();
+        for channel in [0, 1, 200] {
+            let mut out = Rendered::default();
+            midi.render(&Destination::Midi { port: "IAC".into(), channel }, full, &mut out);
+            assert!(out.midi.iter().all(|(_, bytes)| bytes[0] >= 0x80 && bytes[1..].iter().all(|b| *b < 0x80)), "{:?}", out.midi);
+        }
+    }
+
+    #[test]
+    fn a_destination_that_cannot_be_says_why() {
+        assert_eq!(Destination::Dmx { universe: 1, address: 512 }.problem(), None);
+        assert_eq!(Destination::Dmx { universe: 0, address: 1 }.problem().as_deref(), Some("Universe 0: universes count from 1"));
+        assert_eq!(Destination::Dmx { universe: 1, address: 0 }.problem().as_deref(), Some("Address 0: addresses are 1 to 512"));
+        assert_eq!(Destination::Dmx { universe: 1, address: 513 }.problem().as_deref(), Some("Address 513: addresses are 1 to 512"));
+        assert_eq!(Destination::Midi { port: "IAC".into(), channel: 0 }.problem().as_deref(), Some("MIDI channel 0: channels are 1 to 16"));
+        assert_eq!(Destination::Midi { port: "IAC".into(), channel: 16 }.problem(), None);
+        assert_eq!(Destination::Osc { host: "h".into(), port: 0 }.problem(), None);
     }
 
     #[test]
