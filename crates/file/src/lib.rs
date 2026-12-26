@@ -49,6 +49,8 @@
 /// For the tools' tests, which open their part of that show.
 pub const README: &str = include_str!("../README.md");
 
+pub mod store;
+
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -391,7 +393,7 @@ fn write_text(path: &Path, text: &str) -> Result<(), Error> {
 /// disk, which is an empty show. On Unix the folder is synced after the
 /// rename, so the rename itself survives one. (Windows has no way to sync
 /// a folder; its rename is journalled.)
-fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
