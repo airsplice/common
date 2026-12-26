@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -161,6 +161,9 @@ impl<'a> Image<'a> {
 pub struct Sender {
     connections: Arc<Mutex<Vec<Connection>>>,
     port: u16,
+    /// The address the listener is bound to, which says how to reach it
+    /// from this computer to wake its thread.
+    bound: SocketAddr,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
     /// The last picture sent, and the thread that sends it again.
@@ -183,7 +186,13 @@ impl Sender {
             .clone()
             .find_map(|p| TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p))).or_else(|_| TcpListener::bind(("0.0.0.0", p))).ok())
             .with_context(|| format!("No free port from {} to {}", ports.start(), ports.end()))?;
-        let port = listener.local_addr()?.port();
+        Sender::on(listener, name, announce, limits)
+    }
+
+    /// A sender on a listener already bound.
+    fn on(listener: TcpListener, name: &str, announce: bool, limits: Limits) -> Result<Sender> {
+        let bound = listener.local_addr()?;
+        let port = bound.port();
         let connections = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (conns, stopping) = (connections.clone(), stop.clone());
@@ -234,7 +243,7 @@ impl Sender {
         let (last, epoch) = (Arc::new(Mutex::new(None)), Instant::now());
         let (conns, still, stopping) = (connections.clone(), last.clone(), stop.clone());
         let repeat = std::thread::Builder::new().name("omt-repeat".into()).spawn(move || repeat(&conns, &still, epoch, &stopping))?;
-        Ok(Sender { connections, port, stop, accept: Some(accept), last, repeat: Some(repeat), mdns, encoder: None, epoch })
+        Ok(Sender { connections, port, bound, stop, accept: Some(accept), last, repeat: Some(repeat), mdns, encoder: None, epoch })
     }
 
     pub fn port(&self) -> u16 {
@@ -386,6 +395,26 @@ fn receive(stream: &TcpStream, wants: &Wants, limits: Limits) {
     }
 }
 
+/// The addresses on this computer that reach a listener bound to `bound`,
+/// most likely first. A listener on every address of a family is reached
+/// through that family's loopback. One on every IPv6 address may or may
+/// not take IPv4 too (Windows: not unless asked), so IPv4 is only the
+/// second try for it.
+fn ways_in(bound: SocketAddr) -> Vec<SocketAddr> {
+    let port = bound.port();
+    match bound.ip() {
+        IpAddr::V6(ip) if ip.is_unspecified() => vec![(Ipv6Addr::LOCALHOST, port).into(), (Ipv4Addr::LOCALHOST, port).into()],
+        IpAddr::V4(ip) if ip.is_unspecified() => vec![(Ipv4Addr::LOCALHOST, port).into()],
+        _ => vec![bound],
+    }
+}
+
+/// Connect to the listener bound to `bound`, so its thread comes out of
+/// `accept`. False if no connection could be made.
+fn wake(bound: SocketAddr) -> bool {
+    ways_in(bound).iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(200)).is_ok())
+}
+
 /// Start a connection's reader and writer.
 fn connect(stream: TcpStream, list: &Arc<Mutex<Vec<Connection>>>, limits: Limits) -> Option<Connection> {
     let _ = stream.set_nodelay(true);
@@ -456,10 +485,16 @@ impl Drop for Sender {
             let _ = daemon.shutdown();
         }
         self.stop.store(true, Ordering::Relaxed);
-        // Wake the accept thread so it sees the stop.
-        let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(200));
+        // Wake the accept thread so it sees the stop. It is joined only if
+        // it was woken: one that could not be reached is left to end at
+        // the next connection (or with the process) and holds up nothing.
+        let woken = wake(self.bound);
         if let Some(t) = self.accept.take() {
-            let _ = t.join();
+            if woken {
+                let _ = t.join();
+            } else {
+                log::warn!("OMT: the listener on port {} could not be reached to stop it; left behind", self.port);
+            }
         }
         if let Some(t) = self.repeat.take() {
             let _ = t.join();
@@ -681,5 +716,61 @@ mod tests {
             assert!(Instant::now() < deadline, "a receiver that reads nothing was kept");
         }
         drop(rx);
+    }
+
+    /// Start a sender on `listener` and drop it, on another thread so a
+    /// drop that hangs fails the test instead of the whole run.
+    fn stops(listener: TcpListener) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(Sender::on(listener, "Test", false, QUICK).unwrap());
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    #[test]
+    fn a_sender_stops_whichever_family_it_listens_on() {
+        // IPv4 only.
+        assert!(stops(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()), "an IPv4 listener never stopped");
+        assert!(stops(TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap()), "a listener on every IPv4 address never stopped");
+        // IPv6 only, as a listener on every IPv6 address is on Windows:
+        // 127.0.0.1 does not reach it. Not every machine has IPv6.
+        match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(listener) => {
+                let port = listener.local_addr().unwrap().port();
+                assert!(TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(200)).is_err(), "IPv4 reached an IPv6 listener");
+                assert!(stops(listener), "an IPv6 listener never stopped");
+            }
+            Err(e) => eprintln!("no IPv6 here ({e}); the IPv6 half was not run"),
+        }
+        if let Ok(listener) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+            assert!(stops(listener), "a listener on every IPv6 address never stopped");
+        }
+    }
+
+    #[test]
+    fn a_listener_is_woken_through_its_own_family() {
+        assert_eq!(ways_in("[::]:6400".parse().unwrap()), ["[::1]:6400".parse::<SocketAddr>().unwrap(), "127.0.0.1:6400".parse().unwrap()]);
+        assert_eq!(ways_in("0.0.0.0:6400".parse().unwrap()), ["127.0.0.1:6400".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(ways_in("[::1]:6400".parse().unwrap()), ["[::1]:6400".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(ways_in("192.168.1.9:6400".parse().unwrap()), ["192.168.1.9:6400".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn a_sender_whose_listener_cannot_be_reached_still_stops() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sender = Sender::on(listener, "Test", false, QUICK).unwrap();
+        // As if the wake-up had nowhere to go: a port nothing listens on.
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        let real = std::mem::replace(&mut sender.bound, free);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(sender);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "waited for a thread it could not wake");
+        // The thread left behind ends at the next connection.
+        let _ = TcpStream::connect(real);
     }
 }
