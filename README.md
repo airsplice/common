@@ -9,14 +9,14 @@ The code the Airsplice tools share: [Player](https://github.com/airsplice/player
 | Crate | What it is |
 |---|---|
 | `airsplice-dmx` | Art-Net and sACN (E1.31) DMX packets: building them (Lighting sends) and reading them (Player and the system test receive), with the ports, the sACN multicast group and the choice between sACN sources. No sockets. |
-| `airsplice-file` | Reads and writes `.airsplice` files, the one file a show's tools share. Each tool reads and writes its own section and leaves the others as they were. |
+| `airsplice-file` | Reads and writes `.airsplice` files, the one file a show's tools share. Each tool reads and writes its own section and leaves the others as they were. Its `store` keeps an app's own working copy or session: versioned, never written over when it cannot be read. |
 | `airsplice-fixture` | Lighting fixture types (DMX, OSC, MIDI, Philips Hue), the patch, looks, and importers for Open Fixture Library and GDTF files. |
 | `airsplice-memory` | Keeps an app from holding several times the memory it uses: large blocks go straight back to the system, and a save hands back what it took. |
 | `airsplice-midi` | MIDI in and out through CoreMIDI, the ALSA sequencer and WinMM: every input listened to, outputs by name, a virtual source. |
-| `airsplice-omt` | OMT (Open Media Transport): sending, receiving, discovery and the VMX codec. |
+| `airsplice-omt` | OMT (Open Media Transport): sending, receiving, discovery and the VMX codec's planes, encoder and decoder. A sender keeps 64 connections at most and closes one that asks for nothing within 10 seconds. |
 | `airsplice-remote` | Remote control messages: OSC read and written, MIDI Show Control read and written from text. |
 | `airsplice-syphon` | Syphon on macOS without the Syphon framework: a server and a client. |
-| `airsplice-spout` | A Spout 2 sender on Windows. |
+| `airsplice-spout` | Spout 2 on Windows without the Spout SDK: a sender, a receiver and the list of senders. Its errors are its own type. |
 | `airsplice-ui` | What the apps' windows share, on GPUI: the palette, the icons, the small components, and covering a screen with an output. |
 
 `vendor/xattr` is a patched copy of someone else's crate that every tool
@@ -58,6 +58,20 @@ Then, once the change is merged here:
 
 A change that breaks a tool's use of a crate takes a new minor version
 (`v0.2.0`); one that does not takes a new patch version.
+
+## What 0.2.0 changes for a tool
+
+The crates are at 0.2.0, which is not tagged yet. A tool that moves to it:
+
+- `airsplice-omt`: `discovery`, `receiver` and `sender` are no longer
+  public modules; use `airsplice_omt::{Discovery, Source, Receiver,
+  Received, Sender, Image}`. `SERVICE`, `host`, the frame builders in
+  `wire` and the bit writer in `vmx` are private.
+- `airsplice-spout`: `Spout::start`, `Spout::send`, `Receiver::connect`
+  and `Receiver::receive` return `airsplice_spout::Result`.
+- `airsplice-syphon`: the `ffi` module is private.
+- `airsplice-file`: `store::Store` is new, as is
+  `airsplice_fixture::Destination::problem`.
 
 ## The fixture library
 

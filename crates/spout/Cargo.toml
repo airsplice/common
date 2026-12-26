@@ -1,6 +1,6 @@
 [package]
 name = "airsplice-spout"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A Spout 2 sender (Windows): a picture shared with other apps through Direct3D 11"
 license = "Apache-2.0"

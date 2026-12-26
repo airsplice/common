@@ -1,6 +1,6 @@
 [package]
 name = "airsplice-syphon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Syphon on macOS without the Syphon framework: a server and a client"
 license = "Apache-2.0"

@@ -1,6 +1,6 @@
 [package]
 name = "airsplice-midi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "MIDI in and out through each OS's own MIDI service, as the Airsplice tools use it"
 license = "Apache-2.0"
