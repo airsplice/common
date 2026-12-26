@@ -17,9 +17,10 @@ use super::{Attribute, Control, FixtureType, Mode, Protocol, Range};
 /// A `.gdtf` file: its fixture type (keyed by `file_name`), and what of it
 /// could not be used, why.
 pub fn convert(file_name: &str, gdtf: &[u8]) -> Result<(FixtureType, Vec<String>), String> {
-    let files = super::unzip::read(gdtf)?;
-    let (_, xml) = files.iter().find(|(n, _)| n.eq_ignore_ascii_case("description.xml")).ok_or("not a GDTF file: no description.xml in it")?;
-    let text = std::str::from_utf8(xml).map_err(|_| "description.xml is not UTF-8")?;
+    // Only the description is inflated: the models and pictures a GDTF
+    // file also holds are not needed, and are not trusted.
+    let xml = super::unzip::read_one(gdtf, "description.xml")?.ok_or("not a GDTF file: no description.xml in it")?;
+    let text = std::str::from_utf8(&xml).map_err(|_| "description.xml is not UTF-8")?;
     let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = stem.strip_suffix(".gdtf").unwrap_or(stem);
     convert_description(&format!("gdtf/{stem}"), text)
@@ -359,6 +360,17 @@ mod tests {
         assert_eq!((wide.controls[0].steps(), wide.controls[0].default), (65_535, 32_768), "an 8-bit default widened");
         assert_eq!(wide.controls[1].ranges.iter().map(|r| (r.from, r.to, r.label.as_str())).collect::<Vec<_>>(), [(0, 31, "Closed"), (32, 63, "Open"), (64, 255, "Strobe")]);
         assert_eq!(dropped, vec!["Wide: 1 channels on a second DMX address left out".to_string()]);
+    }
+
+    #[test]
+    fn only_the_description_is_inflated() {
+        // A GDTF file whose other entries would fail or balloon if they
+        // were inflated: a megabyte claiming to be 100 bytes, and a model
+        // packed in a way this does not read.
+        let zeros = vec![0u8; 1024 * 1024];
+        let zip = crate::unzip::tests::zip_of(&[("models/bomb.3ds", &zeros[..], 8, Some(100)), ("thumbnail.png", b"png", 99, None), ("description.xml", XML.as_bytes(), 8, None)]);
+        let (t, _) = convert("Acme@Pixel_Bar.gdtf", &zip).unwrap();
+        assert_eq!(t.modes.len(), 2);
     }
 
     #[test]
