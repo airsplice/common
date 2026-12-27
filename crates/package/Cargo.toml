@@ -1,0 +1,10 @@
+[package]
+name = "airsplice-package"
+version = "0.3.0"
+edition = "2024"
+description = "Draws an Airsplice app's icons and packages it for macOS and Linux"
+license = "Apache-2.0"
+
+[dependencies]
+# Draws the icons from assets/icon.svg.
+resvg = { version = "0.45", default-features = false }
