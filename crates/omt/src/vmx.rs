@@ -63,6 +63,12 @@ pub struct Planes {
     pub a: Option<Vec<u8>>,
 }
 
+impl std::fmt::Debug for Planes {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Planes {}x{}{}", self.width, self.height, if self.a.is_some() { " with alpha" } else { "" })
+    }
+}
+
 /// A picture's planes wherever they are kept: what the encoder reads.
 #[derive(Clone, Copy)]
 pub struct View<'a> {

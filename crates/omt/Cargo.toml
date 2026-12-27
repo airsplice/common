@@ -1,6 +1,6 @@
 [package]
 name = "airsplice-omt"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "OMT (Open Media Transport) in Rust: sending, receiving, discovery and the VMX codec"
 license = "Apache-2.0"

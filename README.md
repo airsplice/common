@@ -105,6 +105,13 @@ A tool that moves to 0.2.0:
   each tool carried.
 - `vendor/gpui` and `vendor/blade-graphics`, moved here from Player so
   that every tool is built on the same GPUI.
+- `airsplice-omt`: `Receiver::connect_planes` hands pictures over as the
+  planes they were decoded to (`Received::Planes`), for a receiver that
+  draws planes. `Received` has that new variant, so a `match` on it needs
+  an arm for it.
+- `airsplice-file`: `Store::keyed` keeps the store's version under a key
+  other than `version`, for a document that may have a `version` of its
+  own.
 
 ## The fixture library
 
