@@ -16,6 +16,13 @@ fn main() {
     println!("syphon: ok");
 }
 
+// The crate keeps its CoreFoundation declarations to itself; this test is
+// a client written against the protocol, so it reads the same file.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/ffi.rs"]
+mod ffi;
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
@@ -24,7 +31,7 @@ mod macos {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::{Duration, Instant};
 
-    use airsplice_syphon::ffi::*;
+    use crate::ffi::*;
     use airsplice_syphon::{Client, Directory, Server};
 
     #[derive(Debug, PartialEq)]
@@ -37,7 +44,7 @@ mod macos {
     extern "C" fn heard_notification(_: CFRef, observer: *mut c_void, name: CFRef, _: CFRef, info: CFRef) {
         let tx = unsafe { &*(observer as *const Sender<Heard>) };
         let key = cfstr(UUID_KEY);
-        let uuid = unsafe { string(CFDictionaryGetValue(info, key.0)) }.unwrap_or_default();
+        let uuid = unsafe { string(CFDictionaryGetValue(info, key.raw())) }.unwrap_or_default();
         match unsafe { string(name) }.as_deref() {
             Some(ANNOUNCE) => drop(tx.send(Heard::Announce(uuid))),
             Some(RETIRE) => drop(tx.send(Heard::Retire(uuid))),
@@ -79,11 +86,11 @@ mod macos {
             let center = CFNotificationCenterGetDistributedCenter();
             for n in [ANNOUNCE, RETIRE] {
                 let n = cfstr(n);
-                CFNotificationCenterAddObserver(center, info, heard_notification, n.0, null(), SUSPENSION_DELIVER_IMMEDIATELY);
+                CFNotificationCenterAddObserver(center, info, heard_notification, n.raw(), null(), SUSPENSION_DELIVER_IMMEDIATELY);
             }
             let port_name = cfstr(name);
             let mut ctx = MessagePortContext { version: 0, info, retain: None, release: None, copy_description: None };
-            let port = CFMessagePortCreateLocal(null(), port_name.0, heard_message, &mut ctx, null_mut());
+            let port = CFMessagePortCreateLocal(null(), port_name.raw(), heard_message, &mut ctx, null_mut());
             assert!(!port.is_null());
             let source = CFMessagePortCreateRunLoopSource(null(), port, 0);
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
@@ -95,25 +102,26 @@ mod macos {
         // Announced again whenever anyone asks: clients that hear nothing
         // for 6 seconds after asking drop the server.
         let request = cfstr(ANNOUNCE_REQUEST);
-        unsafe { CFNotificationCenterPostNotificationWithOptions(CFNotificationCenterGetDistributedCenter(), request.0, null(), null(), DELIVER_IMMEDIATELY_OPTION) };
+        unsafe { CFNotificationCenterPostNotificationWithOptions(CFNotificationCenterGetDistributedCenter(), request.raw(), null(), null(), DELIVER_IMMEDIATELY_OPTION) };
         until(&rx, "the announce again", |h| *h == Heard::Announce(uuid.clone()));
 
         // Join as clients do, then a frame.
-        assert!(send(&uuid, ADD_FOR_INFO, archive_string(name).as_deref()));
-        assert!(send(&uuid, ADD_FOR_FRAMES, archive_string(name).as_deref()));
+        assert_eq!(send(&uuid, ADD_FOR_INFO, archive_string(name).as_deref()), Sent::Yes);
+        assert_eq!(send(&uuid, ADD_FOR_FRAMES, archive_string(name).as_deref()), Sent::Yes);
         server.publish(8, 4, &red_over_blue(8, 4));
         let Heard::Message(_, Some(id)) = until(&rx, "the surface", |h| matches!(h, Heard::Message(SURFACE_ID, _))) else { unreachable!() };
         until(&rx, "a new frame", |h| *h == Heard::Message(NEW_FRAME, None));
-        let surface = Owned(unsafe { IOSurfaceLookup(id.parse().unwrap()) });
-        assert!(!surface.0.is_null(), "global, so other processes find it");
+        let surface = unsafe { Owned::new(IOSurfaceLookup(id.parse().unwrap())) };
+        assert!(!surface.is_null(), "global, so other processes find it");
+        let surface = surface.raw();
         unsafe {
-            assert_eq!((IOSurfaceGetWidth(surface.0), IOSurfaceGetHeight(surface.0)), (8, 4));
-            IOSurfaceLock(surface.0, 1, null_mut());
-            let base = IOSurfaceGetBaseAddress(surface.0);
-            let stride = IOSurfaceGetBytesPerRow(surface.0);
+            assert_eq!((IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface)), (8, 4));
+            IOSurfaceLock(surface, 1, null_mut());
+            let base = IOSurfaceGetBaseAddress(surface);
+            let stride = IOSurfaceGetBytesPerRow(surface);
             let first = std::slice::from_raw_parts(base, 4).to_vec();
             let last = std::slice::from_raw_parts(base.add(3 * stride), 4).to_vec();
-            IOSurfaceUnlock(surface.0, 1, null_mut());
+            IOSurfaceUnlock(surface, 1, null_mut());
             assert_eq!(first, [255, 0, 0, 255], "the first row is the bottom: blue");
             assert_eq!(last, [0, 0, 255, 255], "the last row is the top: red");
         }

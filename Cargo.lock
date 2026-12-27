@@ -46,20 +46,21 @@ dependencies = [
 
 [[package]]
 name = "airsplice-dmx"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "airsplice-file"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airsplice-memory",
  "serde",
+ "serde_json",
  "serde_norway",
 ]
 
 [[package]]
 name = "airsplice-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "roxmltree 0.20.0",
@@ -69,11 +70,11 @@ dependencies = [
 
 [[package]]
 name = "airsplice-memory"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "airsplice-midi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alsa",
  "core-foundation-sys",
@@ -84,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "airsplice-omt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -95,21 +96,21 @@ dependencies = [
 
 [[package]]
 name = "airsplice-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rosc",
 ]
 
 [[package]]
 name = "airsplice-spout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "airsplice-syphon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "log",
@@ -118,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "airsplice-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gpui",

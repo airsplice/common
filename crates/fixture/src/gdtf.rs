@@ -17,9 +17,10 @@ use super::{Attribute, Control, FixtureType, Mode, Protocol, Range};
 /// A `.gdtf` file: its fixture type (keyed by `file_name`), and what of it
 /// could not be used, why.
 pub fn convert(file_name: &str, gdtf: &[u8]) -> Result<(FixtureType, Vec<String>), String> {
-    let files = super::unzip::read(gdtf)?;
-    let (_, xml) = files.iter().find(|(n, _)| n.eq_ignore_ascii_case("description.xml")).ok_or("not a GDTF file: no description.xml in it")?;
-    let text = std::str::from_utf8(xml).map_err(|_| "description.xml is not UTF-8")?;
+    // Only the description is inflated: the models and pictures a GDTF
+    // file also holds are not needed, and are not trusted.
+    let xml = super::unzip::read_one(gdtf, "description.xml")?.ok_or("not a GDTF file: no description.xml in it")?;
+    let text = std::str::from_utf8(&xml).map_err(|_| "description.xml is not UTF-8")?;
     let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = stem.strip_suffix(".gdtf").unwrap_or(stem);
     convert_description(&format!("gdtf/{stem}"), text)
@@ -51,8 +52,12 @@ pub fn convert_description(key: &str, xml: &str) -> Result<(FixtureType, Vec<Str
                 Some(refs) => {
                     for (ref_name, at) in refs {
                         let mut c = base.clone();
-                        c.address = super::Address::Dmx(offsets.iter().map(|o| o + at - 1).collect());
-                        controls.push((offsets[0] + at - 1, c, ref_name.clone()));
+                        // Offsets are the file's: one that is 0, or a sum
+                        // past what a channel number holds, stops at the
+                        // end and is refused with the mode below.
+                        let moved = |o: &u16| o.saturating_add(*at).saturating_sub(1);
+                        c.address = super::Address::Dmx(offsets.iter().map(moved).collect());
+                        controls.push((moved(&offsets[0]), c, ref_name.clone()));
                     }
                 }
                 None => controls.push((offsets[0], base, geometry.to_string())),
@@ -83,7 +88,7 @@ pub fn convert_description(key: &str, xml: &str) -> Result<(FixtureType, Vec<Str
                 c
             })
             .collect();
-        let mode = Mode { name, protocol: Protocol::Dmx, controls };
+        let mode = Mode { name, protocol: Protocol::Dmx, controls, other: Default::default() };
         match mode.problem() {
             None if !mode.controls.is_empty() => modes.push(mode),
             None => dropped.push(format!("{}: no DMX channels", mode.name)),
@@ -93,7 +98,7 @@ pub fn convert_description(key: &str, xml: &str) -> Result<(FixtureType, Vec<Str
     if modes.is_empty() {
         return Err(dropped.first().cloned().unwrap_or_else(|| "no DMX modes".into()));
     }
-    Ok((FixtureType { key: key.into(), manufacturer, model, modes }, dropped))
+    Ok((FixtureType { key: key.into(), manufacturer, model, modes, other: Default::default() }, dropped))
 }
 
 /// "1,2" as [1, 2]; "None" (a virtual channel) as nothing.
@@ -106,11 +111,19 @@ fn parse_offsets(s: &str) -> Option<Vec<u16>> {
 /// `bytes` bytes.
 fn dmx_value(s: &str, bytes: usize) -> Option<u32> {
     let (v, from) = match s.split_once('/') {
-        Some((v, b)) => (v.trim().parse::<u64>().ok()?, b.trim().parse::<usize>().ok()?),
+        Some((v, b)) => (v.trim().parse::<u64>().ok()?, b.trim().parse::<u32>().ok()?),
         None => (s.trim().parse::<u64>().ok()?, 1),
     };
+    // A control is one to three bytes; the file's own byte count is any
+    // number at all, so the shifts are checked.
+    let bytes = bytes.clamp(1, 3) as u32;
     let max = (1u64 << (8 * bytes)) - 1;
-    let shifted = if bytes >= from { v << (8 * (bytes - from)) } else { v >> (8 * (from - bytes)) };
+    let shifted = if bytes >= from {
+        // Up by at most 24 bits: a value too large to move is past `max`.
+        v.saturating_mul(1u64 << (8 * (bytes - from)))
+    } else {
+        (from - bytes).checked_mul(8).and_then(|by| v.checked_shr(by)).unwrap_or(0)
+    };
     Some(shifted.min(max) as u32)
 }
 
@@ -178,12 +191,12 @@ fn control(ch: Node, offsets: Vec<u16>, wheels: &HashMap<String, Vec<String>>) -
             let slot = s.attribute("WheelSlotIndex").and_then(|v| v.parse::<usize>().ok()).and_then(|i| wheel.and_then(|w| w.get(i.wrapping_sub(1)))).filter(|n| !n.is_empty());
             let label = s.attribute("Name").filter(|n| !n.is_empty()).map(String::from).or(slot.cloned());
             if let Some(label) = label {
-                ranges.insert(sf, Range { from: sf, to: st, label });
+                ranges.insert(sf, Range { from: sf, to: st, label, other: Default::default() });
                 covered |= sf == from;
             }
         }
         if !covered && functions.len() > 1 && !fname.is_empty() {
-            ranges.entry(from).or_insert(Range { from, to, label: fname });
+            ranges.entry(from).or_insert(Range { from, to, label: fname, other: Default::default() });
         }
     }
     c.ranges = ranges.into_values().collect();
@@ -354,7 +367,7 @@ mod tests {
             "the virtual dimmer left out; red once per pixel"
         );
         assert_eq!(m.controls[0].default, 255);
-        assert_eq!(m.controls[1].ranges, vec![Range { from: 0, to: 127, label: "Open".into() }, Range { from: 128, to: 255, label: "Deep blue".into() }]);
+        assert_eq!(m.controls[1].ranges, vec![Range { from: 0, to: 127, label: "Open".into(), other: Default::default() }, Range { from: 128, to: 255, label: "Deep blue".into(), other: Default::default() }]);
         let wide = t.mode("Wide").unwrap();
         assert_eq!((wide.controls[0].steps(), wide.controls[0].default), (65_535, 32_768), "an 8-bit default widened");
         assert_eq!(wide.controls[1].ranges.iter().map(|r| (r.from, r.to, r.label.as_str())).collect::<Vec<_>>(), [(0, 31, "Closed"), (32, 63, "Open"), (64, 255, "Strobe")]);
@@ -362,10 +375,49 @@ mod tests {
     }
 
     #[test]
+    fn only_the_description_is_inflated() {
+        // A GDTF file whose other entries would fail or balloon if they
+        // were inflated: a megabyte claiming to be 100 bytes, and a model
+        // packed in a way this does not read.
+        let zeros = vec![0u8; 1024 * 1024];
+        let zip = crate::unzip::tests::zip_of(&[("models/bomb.3ds", &zeros[..], 8, Some(100)), ("thumbnail.png", b"png", 99, None), ("description.xml", XML.as_bytes(), 8, None)]);
+        let (t, _) = convert("Acme@Pixel_Bar.gdtf", &zip).unwrap();
+        assert_eq!(t.modes.len(), 2);
+    }
+
+    #[test]
+    fn offsets_that_cannot_be_are_refused_not_summed() {
+        // A channel at offset 0 on geometry repeated at offset 0, and one
+        // repeated past the last channel number there is.
+        let xml = |channel: &str, reference: &str| {
+            format!(
+                r#"<GDTF><FixtureType Name="Bar" Manufacturer="Acme">
+                <Geometries><Geometry Name="Base"><GeometryReference Geometry="Pixel" Name="Pixel 1"><Break DMXBreak="1" DMXOffset="{reference}"/></GeometryReference></Geometry></Geometries>
+                <DMXModes><DMXMode Name="Standard"><DMXChannels>
+                  <DMXChannel Offset="{channel}" Geometry="Pixel"><LogicalChannel Attribute="ColorAdd_R"/></DMXChannel>
+                </DMXChannels></DMXMode></DMXModes></FixtureType></GDTF>"#
+            )
+        };
+        for (channel, reference) in [("0", "0"), ("65535", "65535"), ("2,65535", "7")] {
+            let converted = convert_description("gdtf/bar", &xml(channel, reference));
+            assert!(converted.is_err() || converted.is_ok_and(|(t, dropped)| t.modes.is_empty() || !dropped.is_empty()), "{channel} at {reference} was taken as a channel");
+        }
+        // The same file with numbers a fixture has is read.
+        let (t, dropped) = convert_description("gdtf/bar", &xml("1", "4")).unwrap();
+        assert_eq!((t.modes[0].controls[0].address.clone(), dropped), (Address::Dmx(vec![4]), vec![]));
+    }
+
+    #[test]
     fn values_and_names() {
         assert_eq!(dmx_value("128/1", 2), Some(32768));
         assert_eq!(dmx_value("65535/2", 1), Some(255));
         assert_eq!(dmx_value("12", 1), Some(12));
+        // Byte counts and values no fixture has.
+        assert_eq!(dmx_value("255/0", 1), Some(255));
+        assert_eq!(dmx_value("255/100", 2), Some(0));
+        assert_eq!(dmx_value("255/4294967295", 1), Some(0));
+        assert_eq!(dmx_value("18446744073709551615/1", 3), Some(16_777_215));
+        assert_eq!(dmx_value("18446744073709551615/9", 1), Some(0));
         assert_eq!(attribute("Gobo1PosRotate"), Attribute::GoboRotation);
         assert_eq!(attribute("Color2"), Attribute::ColorWheel);
         assert_eq!(attribute("ColorSub_M"), Attribute::Magenta);

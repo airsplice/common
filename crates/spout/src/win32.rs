@@ -168,7 +168,7 @@ pub struct Spout {
 
 impl Spout {
     /// A sender called `name` (or `name_1` and on, when taken).
-    pub fn start(name: &str) -> windows::core::Result<Spout> {
+    pub fn start(name: &str) -> crate::Result<Spout> {
         let (device, context) = device()?;
         let name = free_name(name, exists);
         // The info block first, so the name never appears without it.
@@ -185,7 +185,7 @@ impl Spout {
     }
 
     /// Share a `width` by `height` BGRA picture (rows packed).
-    pub fn send(&mut self, width: u32, height: u32, bgra: &[u8]) -> windows::core::Result<()> {
+    pub fn send(&mut self, width: u32, height: u32, bgra: &[u8]) -> crate::Result<()> {
         if width == 0 || height == 0 || bgra.len() < width as usize * height as usize * 4 {
             return Ok(());
         }
@@ -315,7 +315,7 @@ pub struct Receiver {
 
 impl Receiver {
     /// Connect to the sender called `name`.
-    pub fn connect(name: &str) -> windows::core::Result<Receiver> {
+    pub fn connect(name: &str) -> crate::Result<Receiver> {
         let (device, context) = device()?;
         let info = Shared::open(name)?;
         let a = cstr(&format!("{name}_SpoutAccessMutex"));
@@ -327,7 +327,7 @@ impl Receiver {
 
     /// The sender's newest frame (BGRA, rows packed), if there is one it has
     /// not given yet.
-    pub fn receive(&mut self) -> windows::core::Result<Option<(u32, u32, Vec<u8>)>> {
+    pub fn receive(&mut self) -> crate::Result<Option<(u32, u32, Vec<u8>)>> {
         // What the sender says it shares now.
         if !lock(&self.info.mutex) {
             return Ok(None);

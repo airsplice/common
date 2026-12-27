@@ -13,12 +13,12 @@ use std::io::Read;
 pub const VIDEO: u8 = 2;
 pub const AUDIO: u8 = 4;
 pub const METADATA: u8 = 1;
-pub const VMX1: u32 = u32::from_le_bytes(*b"VMX1");
-pub const FPA1: u32 = u32::from_le_bytes(*b"FPA1");
+pub(crate) const VMX1: u32 = u32::from_le_bytes(*b"VMX1");
+pub(crate) const FPA1: u32 = u32::from_le_bytes(*b"FPA1");
 pub const PREVIEW_FLAG: i32 = 8;
 /// The VMX frame has an alpha plane.
 pub const ALPHA_FLAG: i32 = 2;
-pub const BT709: i32 = 709;
+pub(crate) const BT709: i32 = 709;
 
 pub const SUBSCRIBE_VIDEO: &str = r#"<OMTSubscribe Video="true" />"#;
 pub const SUBSCRIBE_AUDIO: &str = r#"<OMTSubscribe Audio="true" />"#;
@@ -27,11 +27,14 @@ pub const PREVIEW_ON: &str = r#"<OMTSettings Preview="true" />"#;
 pub const PREVIEW_OFF: &str = r#"<OMTSettings Preview="false" />"#;
 
 /// The largest frame either side reads.
-pub const MAX_DATA: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_DATA: usize = 10 * 1024 * 1024;
+
+/// The most that is allocated for a frame before any of it has arrived.
+const FIRST_ALLOCATION: usize = 64 * 1024;
 
 /// A frame header: version 1, type, timestamp, no per-frame metadata, and
 /// the length of what follows.
-pub fn header(out: &mut Vec<u8>, kind: u8, ticks: i64, len: usize) {
+pub(crate) fn header(out: &mut Vec<u8>, kind: u8, ticks: i64, len: usize) {
     out.push(1);
     out.push(kind);
     out.extend_from_slice(&ticks.to_le_bytes());
@@ -58,8 +61,14 @@ pub fn read_frame(r: &mut impl Read) -> Option<Frame> {
     if !(0..=MAX_DATA as i32).contains(&len) {
         return None;
     }
-    let mut data = vec![0u8; len as usize];
-    r.read_exact(&mut data).ok()?;
+    let len = len as usize;
+    // The length is the other side's word. Memory is taken as the bytes
+    // arrive, not all at once for a frame that may never come.
+    let mut data = Vec::with_capacity(len.min(FIRST_ALLOCATION));
+    r.take(len as u64).read_to_end(&mut data).ok()?;
+    if data.len() != len {
+        return None;
+    }
     let metadata = (u16::from_le_bytes(h[10..12].try_into().unwrap()) as usize).min(data.len());
     Some(Frame { kind: h[1], ticks: i64::from_le_bytes(h[2..10].try_into().unwrap()), metadata, data })
 }
@@ -74,7 +83,7 @@ pub fn command(text: &str) -> Vec<u8> {
 
 /// A frame rate as OMT's numerator and denominator: the closest standard
 /// rate (30 is 30, not 29.97), else whole frames per second.
-pub fn frame_rate(fps: f64) -> (i32, i32) {
+pub(crate) fn frame_rate(fps: f64) -> (i32, i32) {
     let known = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)];
     known
         .into_iter()
@@ -87,7 +96,7 @@ pub fn frame_rate(fps: f64) -> (i32, i32) {
 
 /// A video frame: headers then `payload` (the whole VMX frame, or its
 /// preview prefix).
-pub fn video_frame(ticks: i64, (w, h): (usize, usize), fps: f64, flags: i32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn video_frame(ticks: i64, (w, h): (usize, usize), fps: f64, flags: i32, payload: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(48 + payload.len());
     header(&mut f, VIDEO, ticks, 32 + payload.len());
     let (n, d) = frame_rate(fps);
@@ -103,7 +112,7 @@ pub fn video_frame(ticks: i64, (w, h): (usize, usize), fps: f64, flags: i32, pay
 
 /// An audio frame from interleaved stereo: both channels present, as float
 /// planes.
-pub fn audio_frame(ticks: i64, rate: u32, stereo: &[f32]) -> Vec<u8> {
+pub(crate) fn audio_frame(ticks: i64, rate: u32, stereo: &[f32]) -> Vec<u8> {
     let samples = stereo.len() / 2;
     let mut f = Vec::with_capacity(40 + samples * 8);
     header(&mut f, AUDIO, ticks, 24 + samples * 8);
@@ -206,6 +215,33 @@ mod tests {
         let a = audio_frame(5, 48000, &[0.25, -0.5, 0.75, -1.0]);
         let (rate, stereo) = parse_audio(&read_frame(&mut &a[..]).unwrap()).unwrap();
         assert_eq!((rate, stereo), (48000, vec![0.25, -0.5, 0.75, -1.0]));
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_first_allocation_arrives_whole_or_not_at_all() {
+        let payload: Vec<u8> = (0..FIRST_ALLOCATION * 3 + 7).map(|i| i as u8).collect();
+        let mut f = Vec::new();
+        header(&mut f, METADATA, 9, payload.len());
+        f.extend_from_slice(&payload);
+        // In small pieces, as a network delivers it.
+        struct Dribble<'a>(&'a [u8]);
+        impl Read for Dribble<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.0.len()).min(1000);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let frame = read_frame(&mut Dribble(&f)).unwrap();
+        assert_eq!((frame.kind, frame.ticks), (METADATA, 9));
+        assert!(frame.data == payload);
+        // The same frame cut short is no frame.
+        assert!(read_frame(&mut Dribble(&f[..f.len() - 1])).is_none());
+        // A header promising the largest frame, and nothing after it.
+        let mut promise = Vec::new();
+        header(&mut promise, METADATA, 0, MAX_DATA);
+        assert!(read_frame(&mut &promise[..]).is_none());
     }
 
     #[test]

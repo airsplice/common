@@ -24,6 +24,39 @@ mod win32;
 #[cfg(windows)]
 pub use win32::{Receiver, Spout, senders};
 
+/// Why Spout could not do something: what Windows said, as its own code
+/// and message. The crate's own type, so a tool that uses it need not
+/// name the `windows` crate (or the release of it this crate builds with).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    code: i32,
+    message: String,
+}
+
+impl Error {
+    /// The `HRESULT` Windows gave.
+    pub fn code(&self) -> i32 {
+        self.code
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { write!(f, "Windows error 0x{:08X}", self.code) } else { write!(f, "{} (0x{:08X})", self.message, self.code) }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[cfg(windows)]
+impl From<windows::core::Error> for Error {
+    fn from(e: windows::core::Error) -> Error {
+        Error { code: e.code().0, message: e.message().trim().to_string() }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
 /// Slot size in the sender list, and the most slots it has.
 pub const NAME_LEN: usize = 256;
 pub const MAX_SENDERS: usize = 64;
@@ -102,6 +135,16 @@ mod tests {
         assert_eq!(&b[16..20], &[0; 4], "usage");
         assert_eq!(&b[20..23], b"C:\\");
         assert_eq!(&b[276..280], &[0; 4], "partner id");
+    }
+
+    #[test]
+    fn an_error_shows_what_windows_said_and_its_code() {
+        let e = Error { code: 0x887A0005u32 as i32, message: "The GPU device instance has been suspended.".into() };
+        assert_eq!(e.to_string(), "The GPU device instance has been suspended. (0x887A0005)");
+        assert_eq!(e.code(), 0x887A0005u32 as i32);
+        assert_eq!(Error { code: -1, message: String::new() }.to_string(), "Windows error 0xFFFFFFFF");
+        // It goes where any error goes.
+        let _: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
     }
 
     #[test]

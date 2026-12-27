@@ -22,7 +22,12 @@
 //!
 //! Messages to clients go from a thread per client, newest of each kind
 //! only: a client that is slow to take them (the send waits) holds up
-//! neither the picture nor the other clients.
+//! neither the picture nor the other clients. A send waits one second at
+//! most (`ffi::SEND_TIMEOUT`). A client that misses that skips the frame
+//! and stays a client; a new surface is offered to it again until it takes
+//! it. Only a client whose port is gone is forgotten. Stopping the server
+//! can therefore take up to two seconds for each client that is stuck: one
+//! for the send under way and one for telling it the server has retired.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -63,18 +68,37 @@ impl Client {
                     while q.0.is_empty() && !q.1 {
                         q = ob.ready.wait(q).unwrap();
                     }
+                    // Closing: what is still waiting is for a client that
+                    // has left or a server that is stopping.
+                    if q.1 {
+                        return;
+                    }
                     match q.0.pop_front() {
                         Some(m) => m,
                         None => return,
                     }
                 };
-                if !send(&name, next.0, next.1.as_deref()) {
-                    // Gone: forget it (its thread ends when dropped).
-                    let gone = shared.lock().unwrap().map.remove(&name);
-                    if let Some(mut c) = gone {
-                        c.thread = None;
+                match send(&name, next.0, next.1.as_deref()) {
+                    Sent::Yes => {}
+                    // A frame it did not take is a frame it skips: the next
+                    // one says the same thing. The surface it must hear of,
+                    // or it would go on reading the old one, so that is
+                    // tried again unless a newer one is waiting or the
+                    // client is being dropped.
+                    Sent::TimedOut => {
+                        let mut q = ob.queue.lock().unwrap();
+                        if next.0 == SURFACE_ID && !q.1 && !q.0.iter().any(|(id, _)| *id == SURFACE_ID) {
+                            q.0.push_front(next);
+                        }
                     }
-                    return;
+                    Sent::Gone => {
+                        // Forget it (its thread ends when dropped).
+                        let gone = shared.lock().unwrap().map.remove(&name);
+                        if let Some(mut c) = gone {
+                            c.thread = None;
+                        }
+                        return;
+                    }
                 }
             })
             .expect("starting a Syphon client thread");
@@ -129,13 +153,18 @@ impl Server {
     /// A server listed under `app_name` in clients.
     pub fn start(app_name: &str) -> Result<Server> {
         let uuid = unsafe {
-            let u = Owned(CFUUIDCreate(null()));
-            let s = Owned(CFUUIDCreateString(null(), u.0));
-            format!("info.v002.Syphon.{}", string(s.0).unwrap_or_default())
+            let u = Owned::new(CFUUIDCreate(null()));
+            let s = Owned::new(CFUUIDCreateString(null(), u.raw()));
+            format!("info.v002.Syphon.{}", string(s.raw()).unwrap_or_default())
         };
         let surfaces = {
             let kind = cfdict(&[(&cfstr("SyphonSurfaceType"), &cfstr("SyphonSurfaceTypeIOSurface"))]);
-            Owned(unsafe { CFArrayCreate(null(), &kind.0, 1, &kCFTypeArrayCallBacks) })
+            if kind.is_null() {
+                bail!("Could not describe the Syphon server");
+            }
+            // SAFETY: an array of one live object, which the array retains;
+            // the result is a new immutable CFArray we own.
+            unsafe { Owned::new(CFArrayCreate(null(), &kind.raw(), 1, &kCFTypeArrayCallBacks)) }
         };
         let description = cfdict(&[
             (&cfstr(VERSION_KEY), &cfnum(0)),
@@ -149,9 +178,29 @@ impl Server {
         // requests runs on a thread of its own.
         let run_loop = Arc::new(Mutex::new(None::<Owned>));
         let (started_tx, started_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let (sh, rl) = (shared.clone(), run_loop.clone());
-        let thread = std::thread::Builder::new().name("syphon".into()).spawn(move || serve(sh, rl, started_tx))?;
-        match started_rx.recv() {
+        let given_up = Arc::new(Mutex::new(false));
+        let (sh, rl, gu) = (shared.clone(), run_loop.clone(), given_up.clone());
+        let thread = std::thread::Builder::new().name("syphon".into()).spawn(move || serve(sh, rl, started_tx, gu))?;
+        // Opening the port and announcing are calls to system services. If
+        // one of them hangs, the caller (an output being opened) gets an
+        // error instead of hanging with it.
+        let started = match started_rx.recv_timeout(START_TIMEOUT) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The thread reports under this lock, so either it has
+                // reported by now or it will see that nobody is waiting,
+                // undo what it did and end by itself.
+                let mut given_up = given_up.lock().unwrap();
+                match started_rx.try_recv() {
+                    Ok(r) => Ok(r),
+                    Err(_) => {
+                        *given_up = true;
+                        bail!("Syphon did not start within {} seconds", START_TIMEOUT.as_secs());
+                    }
+                }
+            }
+            other => other.map_err(|_| ()),
+        };
+        match started {
             Ok(Ok(())) => Ok(Server { shared, surface: None, run_loop, thread: Some(thread) }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -162,48 +211,70 @@ impl Server {
     }
 }
 
+/// How long [`Server::start`] waits for the server's thread to open its
+/// port and announce itself. Both normally take a few milliseconds.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Post one of Syphon's notifications with this server's description.
 fn notify(shared: &Shared, name: &str) {
     let (name, object) = (cfstr(name), cfstr(&shared.uuid));
-    unsafe { CFNotificationCenterPostNotificationWithOptions(CFNotificationCenterGetDistributedCenter(), name.0, object.0, shared.description.0, DELIVER_IMMEDIATELY_OPTION) }
+    // SAFETY: live objects (the description may be null, which posts none).
+    unsafe { CFNotificationCenterPostNotificationWithOptions(CFNotificationCenterGetDistributedCenter(), name.raw(), object.raw(), shared.description.raw(), DELIVER_IMMEDIATELY_OPTION) }
 }
 
-fn serve(shared: Arc<Shared>, run_loop: Arc<Mutex<Option<Owned>>>, started: std::sync::mpsc::Sender<Result<(), String>>) {
+fn serve(shared: Arc<Shared>, run_loop: Arc<Mutex<Option<Owned>>>, started: std::sync::mpsc::Sender<Result<(), String>>, given_up: Arc<Mutex<bool>>) {
     let info = Arc::as_ptr(&shared) as *mut c_void;
     let name = cfstr(&shared.uuid);
     let mut ctx = MessagePortContext { version: 0, info, retain: None, release: None, copy_description: None };
-    let port = Owned(unsafe { CFMessagePortCreateLocal(null(), name.0, on_message, &mut ctx, null_mut()) });
-    if port.0.is_null() {
+    // SAFETY: `name` is a live CFString and `ctx` is copied by the call.
+    // `info` points into `shared`, which this thread holds until it returns,
+    // after the port is invalidated.
+    let port = unsafe { Owned::new(CFMessagePortCreateLocal(null(), name.raw(), on_message, &mut ctx, null_mut())) };
+    if port.is_null() {
         let _ = started.send(Err("Could not open Syphon's message port".into()));
         return;
     }
     let center = unsafe { CFNotificationCenterGetDistributedCenter() };
     unsafe {
-        let source = Owned(CFMessagePortCreateRunLoopSource(null(), port.0, 0));
+        let source = Owned::new(CFMessagePortCreateRunLoopSource(null(), port.raw(), 0));
         let rl = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(rl, source.0, kCFRunLoopDefaultMode);
+        CFRunLoopAddSource(rl, source.raw(), kCFRunLoopDefaultMode);
+        // The run loop is borrowed: retain it to own a reference.
         CFRetain(rl);
-        *run_loop.lock().unwrap() = Some(Owned(rl));
+        *run_loop.lock().unwrap() = Some(Owned::new(rl));
         // Distributed notifications arrive on the main thread's run loop
         // (the app's), whichever thread asks for them.
         let request = cfstr(ANNOUNCE_REQUEST);
-        CFNotificationCenterAddObserver(center, info, on_announce_request, request.0, null(), SUSPENSION_DELIVER_IMMEDIATELY);
+        CFNotificationCenterAddObserver(center, info, on_announce_request, request.raw(), null(), SUSPENSION_DELIVER_IMMEDIATELY);
     }
     notify(&shared, ANNOUNCE);
-    let _ = started.send(Ok(()));
-    unsafe { CFRunLoopRun() };
+    // Run only if `start` is still waiting: a server nobody holds could
+    // never be stopped.
+    let wanted = {
+        let given_up = given_up.lock().unwrap();
+        !*given_up && started.send(Ok(())).is_ok()
+    };
+    if wanted {
+        unsafe { CFRunLoopRun() };
+    } else {
+        notify(&shared, RETIRE);
+    }
     unsafe {
         CFNotificationCenterRemoveEveryObserver(center, info);
-        CFMessagePortInvalidate(port.0);
+        CFMessagePortInvalidate(port.raw());
     }
 }
 
 extern "C" fn on_announce_request(_: CFRef, observer: *mut c_void, _: CFRef, _: CFRef, _: CFRef) {
+    // SAFETY: `observer` points into the `Arc<Shared>` the serve thread
+    // holds until after it has removed this observer.
     let shared = unsafe { &*(observer as *const Shared) };
     notify(shared, ANNOUNCE);
 }
 
 extern "C" fn on_message(_: CFRef, msgid: i32, data: CFRef, info: *mut c_void) -> CFRef {
+    // SAFETY: `info` points into the `Arc<Shared>` the serve thread holds
+    // until after it has invalidated this port.
     let shared = unsafe { &*(info as *const Shared) };
     let Some(client) = (unsafe { unarchive(data) }) else { return null() };
     let mut clients = shared.clients.lock().unwrap();
@@ -258,14 +329,16 @@ impl Server {
             let props = unsafe {
                 cfdict_raw(&[
                     (kIOSurfaceIsGlobal, kCFBooleanTrue),
-                    (kIOSurfaceWidth, width.0),
-                    (kIOSurfaceHeight, height.0),
-                    (kIOSurfacePixelFormat, format.0),
-                    (kIOSurfaceBytesPerElement, bytes.0),
+                    (kIOSurfaceWidth, width.raw()),
+                    (kIOSurfaceHeight, height.raw()),
+                    (kIOSurfacePixelFormat, format.raw()),
+                    (kIOSurfaceBytesPerElement, bytes.raw()),
                 ])
             };
-            let s = Owned(unsafe { IOSurfaceCreate(props.0) });
-            if s.0.is_null() {
+            // SAFETY: `props` is a live dictionary, or null if it could not
+            // be made, which is checked first.
+            let s = if props.is_null() { props } else { unsafe { Owned::new(IOSurfaceCreate(props.raw())) } };
+            if s.is_null() {
                 log::warn!("Syphon: could not make a {w}x{h} surface");
                 return;
             }
@@ -273,21 +346,31 @@ impl Server {
             changed = true;
         }
         let Some((surface, _, _)) = &self.surface else { return };
+        let surface = surface.raw();
+        // SAFETY: `surface` is a live IOSurface this server made `w` by `h`.
+        // Rows are written only between the lock and the unlock, each `row`
+        // bytes from `src` (long enough, checked above) to a row of the
+        // surface, whose rows are at least `row` long (checked below).
         unsafe {
-            if IOSurfaceLock(surface.0, 0, null_mut()) != 0 {
+            if IOSurfaceLock(surface, 0, null_mut()) != 0 {
                 return;
             }
-            let base = IOSurfaceGetBaseAddress(surface.0);
-            let stride = IOSurfaceGetBytesPerRow(surface.0);
+            let base = IOSurfaceGetBaseAddress(surface);
+            let stride = IOSurfaceGetBytesPerRow(surface);
             let row = w as usize * 4;
+            if base.is_null() || stride < row {
+                IOSurfaceUnlock(surface, 0, null_mut());
+                return;
+            }
             // First row in memory is the bottom of the picture.
             for y in 0..h as usize {
                 let from = &src[(h as usize - 1 - y) * row..][..row];
                 ptr::copy_nonoverlapping(from.as_ptr(), base.add(y * stride), row);
             }
-            IOSurfaceUnlock(surface.0, 0, null_mut());
+            IOSurfaceUnlock(surface, 0, null_mut());
         }
-        let id = unsafe { IOSurfaceGetID(surface.0) };
+        // SAFETY: a live IOSurface.
+        let id = unsafe { IOSurfaceGetID(surface) };
         let mut clients = self.shared.clients.lock().unwrap();
         clients.surface = Some(id);
         for c in clients.map.values() {
@@ -306,13 +389,16 @@ impl Drop for Server {
         let clients = std::mem::take(&mut self.shared.clients.lock().unwrap().map);
         for (name, c) in &clients {
             if c.info {
+                // One try each: a client that does not take it still hears
+                // the retire notification below.
                 send(name, RETIRE_SERVER, None);
             }
         }
         drop(clients);
         notify(&self.shared, RETIRE);
         if let Some(rl) = self.run_loop.lock().unwrap().as_ref() {
-            unsafe { CFRunLoopStop(rl.0) };
+            // SAFETY: a live CFRunLoop; stopping it is safe from any thread.
+            unsafe { CFRunLoopStop(rl.raw()) };
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();

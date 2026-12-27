@@ -1,6 +1,6 @@
 [package]
 name = "airsplice-file"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Reads and writes .airsplice files, the documents Airsplice tools share"
 license = "Apache-2.0"
@@ -10,5 +10,7 @@ publish = false
 # A save hands back the memory it took when its lock is let go.
 airsplice-memory = { path = "../memory" }
 serde = { version = "1.0.229", features = ["derive"] }
+# The apps' own working copies and sessions (`store`) are JSON.
+serde_json = "1.0.154"
 # A maintained fork of serde_yaml, which is no longer maintained.
 serde_norway = "0.9.42"

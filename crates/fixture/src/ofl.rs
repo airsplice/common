@@ -64,7 +64,7 @@ pub fn convert(manufacturer_key: &str, manufacturer: &str, fixture_key: &str, js
         let name = m.get("name").and_then(Value::as_str).unwrap_or("Mode").to_string();
         match channels.mode(&d, m) {
             Ok(controls) => {
-                let mode = Mode { name: name.clone(), protocol: Protocol::Dmx, controls };
+                let mode = Mode { name: name.clone(), protocol: Protocol::Dmx, controls, other: Default::default() };
                 match mode.problem() {
                     None => modes.push(mode),
                     Some(p) => dropped.push(p),
@@ -85,7 +85,7 @@ pub fn convert(manufacturer_key: &str, manufacturer: &str, fixture_key: &str, js
             m.name = format!("{} {n}", m.name);
         }
     }
-    Ok((FixtureType { key: format!("ofl/{manufacturer_key}/{fixture_key}"), manufacturer: manufacturer.into(), model, modes }, dropped))
+    Ok((FixtureType { key: format!("ofl/{manufacturer_key}/{fixture_key}"), manufacturer: manufacturer.into(), model, modes, other: Default::default() }, dropped))
 }
 
 /// A fixture's channels by key: its own, and its template channels for
@@ -358,8 +358,12 @@ fn control(d: &Value, name: &str, ch: &Value, channels: Vec<u16>, fines: usize) 
         _ => fines + 1,
     };
     let scale = |v: u64, high: bool| -> u32 {
-        let v = v as i64;
-        let shift = 8 * (used as i64 - written as i64);
+        // A control is three bytes at most (a mode with more is refused
+        // later), and a value is no larger than the widest of those: the
+        // file's own numbers are held to that, so no shift is too far.
+        let (used, written) = (used.clamp(1, 3) as i64, written.clamp(1, 8) as i64);
+        let v = v.min(u32::MAX as u64) as i64;
+        let shift = 8 * (used - written);
         let s = if shift >= 0 { (v << shift) | if high { (1 << shift) - 1 } else { 0 } } else { v >> -shift };
         s.clamp(0, (1i64 << (8 * used)) - 1) as u32
     };
@@ -376,7 +380,7 @@ fn control(d: &Value, name: &str, ch: &Value, channels: Vec<u16>, fines: usize) 
             .filter_map(|cap| {
                 let r = cap.get("dmxRange")?.as_array()?;
                 let (from, to) = (r.first()?.as_u64()?, r.get(1)?.as_u64()?);
-                Some(Range { from: scale(from, false), to: scale(to, true).max(scale(from, false)), label: describe(d, name, cap) })
+                Some(Range { from: scale(from, false), to: scale(to, true).max(scale(from, false)), label: describe(d, name, cap), other: Default::default() })
             })
             .collect();
     }
@@ -392,12 +396,13 @@ fn attribute(d: &Value, name: &str, caps: &[&Value]) -> Attribute {
     // those that do nothing.
     let span = |c: &&Value| -> u64 {
         let r = c.get("dmxRange").and_then(Value::as_array);
-        r.and_then(|r| Some(r.get(1)?.as_u64()? + 1 - r.first()?.as_u64()?)).unwrap_or(1)
+        // A range written backwards covers nothing.
+        r.and_then(|r| Some(r.get(1)?.as_u64()?.saturating_add(1).saturating_sub(r.first()?.as_u64()?))).unwrap_or(1)
     };
     let mut cover: Vec<(&str, u64, usize)> = Vec::new();
     for (i, c) in caps.iter().enumerate() {
         match cover.iter_mut().find(|(k, _, _)| *k == kind(c)) {
-            Some(e) => e.1 += span(c),
+            Some(e) => e.1 = e.1.saturating_add(span(c)),
             None => cover.push((kind(c), span(c), i)),
         }
     }
@@ -577,7 +582,7 @@ mod tests {
         assert_eq!(four.controls[0].address, Address::Dmx(vec![1]), "the fine channel is not in this mode");
         let strobe = &four.controls[2];
         assert_eq!((strobe.attribute, strobe.default), (Attribute::Shutter, 128));
-        assert_eq!(strobe.ranges[1], Range { from: 10, to: 255, label: "Strobe slow to fast".into() });
+        assert_eq!(strobe.ranges[1], Range { from: 10, to: 255, label: "Strobe slow to fast".into(), other: Default::default() });
         assert_eq!(four.controls[3].attribute, Attribute::ColorWheel);
         assert_eq!(four.controls[3].ranges[1].label, "Deep red");
         let six = t.mode("6ch").unwrap();
@@ -586,6 +591,27 @@ mod tests {
         assert_eq!(six.footprint(), 6);
         // 16 bit: the 8-bit ranges and default widen.
         assert_eq!(six.controls[2].default, 128);
+    }
+
+    #[test]
+    fn numbers_no_fixture_has_do_not_panic() {
+        // Ranges written backwards and past any channel, a default past
+        // 64 bits' worth of sense, and more fine channels than a control
+        // has bytes.
+        let json = r#"{ "name": "Odd", "availableChannels": {
+            "Pan": { "fineChannelAliases": ["Pan 2", "Pan 3", "Pan 4", "Pan 5", "Pan 6", "Pan 7", "Pan 8", "Pan 9", "Pan 10"], "defaultValue": 18446744073709551615, "capabilities": [
+              { "dmxRange": [255, 0], "type": "Pan" },
+              { "dmxRange": [0, 18446744073709551615], "type": "Pan" },
+              { "dmxRange": [18446744073709551615, 18446744073709551615], "type": "Tilt" } ] } },
+          "modes": [
+            { "name": "Coarse", "channels": ["Pan"] },
+            { "name": "Three", "channels": ["Pan", "Pan 2", "Pan 3"] },
+            { "name": "All", "channels": ["Pan", "Pan 2", "Pan 3", "Pan 4", "Pan 5", "Pan 6", "Pan 7", "Pan 8", "Pan 9", "Pan 10"] } ] }"#;
+        // Whatever it makes of it, every value it keeps is inside its
+        // control's travel or the mode is reported as dropped.
+        if let Ok((t, _)) = convert("m", "M", "odd", json) {
+            assert_eq!(t.problem(), None);
+        }
     }
 
     #[test]
