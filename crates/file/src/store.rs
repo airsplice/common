@@ -54,6 +54,8 @@ pub struct Store {
     in_the_way: AtomicBool,
     /// The file is made for this user alone to read.
     private: bool,
+    /// The key the version is kept under.
+    key: &'static str,
 }
 
 /// What [`Store::load`] found.
@@ -105,18 +107,38 @@ impl SetAside {
     }
 }
 
-/// Just the version of a kept file. Everything else is skipped, not read.
-#[derive(serde::Deserialize)]
-struct Peek {
-    #[serde(default)]
-    version: Option<serde_json::Value>,
+/// Just the version of a kept file, from under `key`. Everything else is
+/// skipped, not read.
+fn peek(bytes: &[u8], key: &str) -> Result<Option<serde_json::Value>, serde_json::Error> {
+    struct Peek<'a>(&'a str);
+    impl<'de> serde::de::Visitor<'de> for Peek<'_> {
+        type Value = Option<serde_json::Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut version = None;
+            while let Some(k) = map.next_key::<std::borrow::Cow<str>>()? {
+                if k == self.0 {
+                    version = Some(map.next_value()?);
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(version)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let version = serde::Deserializer::deserialize_map(&mut de, Peek(key))?;
+    de.end()?;
+    Ok(version)
 }
 
 impl Store {
     /// The document kept at `path`. `newest` is the version this build
     /// writes, from 1; a file naming a later one is set aside.
     pub fn new(path: impl Into<PathBuf>, newest: u64) -> Store {
-        Store { path: path.into(), newest: newest.max(1), in_the_way: AtomicBool::new(false), private: false }
+        Store { path: path.into(), newest: newest.max(1), in_the_way: AtomicBool::new(false), private: false, key: VERSION_KEY }
     }
 
     /// The same store, for a document that holds keys or passwords: the
@@ -124,6 +146,15 @@ impl Store {
     /// is the temporary file a write goes through.
     pub fn private(mut self) -> Store {
         self.private = true;
+        self
+    }
+
+    /// The same store, keeping the version under `key` and not `version`:
+    /// for a document that may have a `version` key of its own. A type
+    /// that keeps keys it does not know must drop this one when it reads,
+    /// or it would be written a second time.
+    pub fn keyed(mut self, key: &'static str) -> Store {
+        self.key = key;
         self
     }
 
@@ -152,17 +183,16 @@ impl Store {
             Err(e) => return Loaded::SetAside(self.set_aside(Reason::Unreadable(e.to_string()))),
         };
         // Not an object, but JSON all the same: from before versions.
-        // (Asked first: a list would be read as a `Peek` by position.)
         let object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
-        let version = match serde_json::from_slice::<Peek>(&bytes) {
+        let version = match peek(&bytes, self.key) {
             _ if !object => match serde_json::from_slice::<serde::de::IgnoredAny>(&bytes) {
                 Ok(_) => 1,
                 Err(e) => return Loaded::SetAside(self.set_aside(Reason::Unreadable(e.to_string()))),
             },
-            Ok(Peek { version: None }) => 1,
-            Ok(Peek { version: Some(v) }) => match v.as_u64().filter(|v| *v >= 1) {
+            Ok(None) => 1,
+            Ok(Some(v)) => match v.as_u64().filter(|v| *v >= 1) {
                 Some(v) => v,
-                None => return Loaded::SetAside(self.set_aside(Reason::Unreadable("version: a whole number from 1".into()))),
+                None => return Loaded::SetAside(self.set_aside(Reason::Unreadable(format!("{}: a whole number from 1", self.key)))),
             },
             Err(e) => return Loaded::SetAside(self.set_aside(Reason::Unreadable(e.to_string()))),
         };
@@ -222,11 +252,11 @@ impl Store {
         }
         // Checked where tests run: a key written twice would be read back
         // as whichever the reader takes last.
-        if cfg!(debug_assertions) && serde_json::from_slice::<Peek>(&body).is_ok_and(|p| p.version.is_some()) {
-            return Err(invalid("a kept document must not have a key called version: that is the store's"));
+        if cfg!(debug_assertions) && peek(&body, self.key).is_ok_and(|v| v.is_some()) {
+            return Err(invalid(&format!("a kept document must not have a key called {}: that is the store's", self.key)));
         }
         let mut out = Vec::with_capacity(body.len() + 32);
-        out.extend_from_slice(format!("{{\n  \"{VERSION_KEY}\": {}", self.newest).as_bytes());
+        out.extend_from_slice(format!("{{\n  \"{}\": {}", self.key, self.newest).as_bytes());
         if body.iter().skip(1).find(|b| !b.is_ascii_whitespace()) == Some(&b'}') {
             out.extend_from_slice(b"\n}");
         } else {
@@ -438,5 +468,25 @@ mod tests {
         let _ = mode(&open);
         assert_eq!(names(&dir), ["keys.json", "open.json"], "no temporary file is left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_document_with_a_version_of_its_own_is_kept_under_another_key() {
+        let dir = folder("keyed");
+        let store = Store::new(dir.join("par.json"), 2).keyed("kept_as");
+        // The document's own version is its own, whatever it holds.
+        store.save(&serde_json::json!({"name": "Par", "version": "1.4"})).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.starts_with("{\n  \"kept_as\": 2,"), "{text}");
+        let value = read(store.load::<serde_json::Value>());
+        assert_eq!((value["version"].as_str(), value["kept_as"].as_u64()), (Some("1.4"), Some(2)));
+        // A file from before, with only its own version, is version 1.
+        std::fs::write(store.path(), r#"{"name": "Par", "version": 9}"#).unwrap();
+        assert_eq!(read(store.load_with(|version, _| Ok(version))), 1);
+        // A newer one is set aside by the store's key, and the store's key is not the document's to write.
+        std::fs::write(store.path(), r#"{"kept_as": 3, "name": "Par"}"#).unwrap();
+        assert!(matches!(store.load::<serde_json::Value>(), Loaded::SetAside(a) if a.reason == Reason::Newer { version: 3, newest: 2 }));
+        assert_eq!(store.save(&serde_json::json!({"kept_as": 1})).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
