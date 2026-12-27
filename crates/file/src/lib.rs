@@ -394,6 +394,14 @@ fn write_text(path: &Path, text: &str) -> Result<(), Error> {
 /// rename, so the rename itself survives one. (Windows has no way to sync
 /// a folder; its rename is journalled.)
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_as(path, bytes, false)
+}
+
+/// [`write_bytes`], and when `private` the file is this user's alone to
+/// read from the moment it is made (Unix mode 0600), temporary name
+/// included: for a file that holds keys. Elsewhere than Unix a file in
+/// the user's own folders is already theirs alone.
+pub(crate) fn write_bytes_as(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
@@ -402,7 +410,15 @@ pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let written = (|| {
         // `create_new`: the name is this write's own, so a file already
         // there is not ours to write through (a link left there, say).
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

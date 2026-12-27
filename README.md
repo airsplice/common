@@ -61,7 +61,7 @@ A change that breaks a tool's use of a crate takes a new minor version
 
 ## What 0.2.0 changes for a tool
 
-The crates are at 0.2.0, which is not tagged yet. A tool that moves to it:
+A tool that moves to 0.2.0:
 
 - `airsplice-omt`: `discovery`, `receiver` and `sender` are no longer
   public modules; use `airsplice_omt::{Discovery, Source, Receiver,
@@ -72,6 +72,17 @@ The crates are at 0.2.0, which is not tagged yet. A tool that moves to it:
 - `airsplice-syphon`: the `ffi` module is private.
 - `airsplice-file`: `store::Store` is new, as is
   `airsplice_fixture::Destination::problem`.
+
+## What 0.2.1 adds
+
+`airsplice-file` only, and nothing a tool on 0.2.0 has to change:
+
+- `Store::private()`: the file, and the temporary file a write goes
+  through, are readable by this user alone (Unix mode 0600). For a kept
+  file that holds keys.
+- `Store::load_with` hands a file that is JSON but not an object (a bare
+  list, from before these files had versions) to the reader as version 1,
+  where it used to set it aside.
 
 ## The fixture library
 

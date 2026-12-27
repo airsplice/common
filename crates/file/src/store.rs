@@ -52,6 +52,8 @@ pub struct Store {
     /// A file that could not be used could not be moved aside either: it
     /// is still at `path`, and nothing is written over it.
     in_the_way: AtomicBool,
+    /// The file is made for this user alone to read.
+    private: bool,
 }
 
 /// What [`Store::load`] found.
@@ -114,7 +116,15 @@ impl Store {
     /// The document kept at `path`. `newest` is the version this build
     /// writes, from 1; a file naming a later one is set aside.
     pub fn new(path: impl Into<PathBuf>, newest: u64) -> Store {
-        Store { path: path.into(), newest: newest.max(1), in_the_way: AtomicBool::new(false) }
+        Store { path: path.into(), newest: newest.max(1), in_the_way: AtomicBool::new(false), private: false }
+    }
+
+    /// The same store, for a document that holds keys or passwords: the
+    /// file is made readable by this user alone (Unix mode 0600), and so
+    /// is the temporary file a write goes through.
+    pub fn private(mut self) -> Store {
+        self.private = true;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -131,13 +141,24 @@ impl Store {
     /// the newest) and its bytes. For a caller that reads older versions
     /// differently, or checks what it read: an error from `read` sets the
     /// file aside like any other that cannot be used.
+    ///
+    /// A file that is JSON but not an object (a bare list, as some of
+    /// these files once were) has nowhere to name a version: it is handed
+    /// to `read` as version 1, to read or refuse.
     pub fn load_with<T>(&self, read: impl FnOnce(u64, &[u8]) -> Result<T, String>) -> Loaded<T> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
             Err(e) => return Loaded::SetAside(self.set_aside(Reason::Unreadable(e.to_string()))),
         };
+        // Not an object, but JSON all the same: from before versions.
+        // (Asked first: a list would be read as a `Peek` by position.)
+        let object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
         let version = match serde_json::from_slice::<Peek>(&bytes) {
+            _ if !object => match serde_json::from_slice::<serde::de::IgnoredAny>(&bytes) {
+                Ok(_) => 1,
+                Err(e) => return Loaded::SetAside(self.set_aside(Reason::Unreadable(e.to_string()))),
+            },
             Ok(Peek { version: None }) => 1,
             Ok(Peek { version: Some(v) }) => match v.as_u64().filter(|v| *v >= 1) {
                 Some(v) => v,
@@ -188,7 +209,7 @@ impl Store {
         if let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(folder)?;
         }
-        crate::write_bytes(&self.path, &bytes)
+        crate::write_bytes_as(&self.path, &bytes, self.private)
     }
 
     /// `body`, a pretty-printed JSON object, with the version as its first
@@ -382,5 +403,40 @@ mod tests {
             store.save(&Working::default()).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_from_before_versions_is_handed_to_the_reader_as_version_1() {
+        let dir = folder("list");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.join("bridges.json"), 1);
+        std::fs::write(store.path(), " [\"a\", \"b\"]").unwrap();
+        let read = store.load_with(|version, bytes| serde_json::from_slice::<Vec<String>>(bytes).map(|list| (version, list)).map_err(|e| e.to_string()));
+        assert!(matches!(read, Loaded::Read((1, ref list)) if list == &["a", "b"]), "{read:?}");
+        // Read as the document itself, a list is no document: set aside.
+        assert!(matches!(store.load::<Working>(), Loaded::SetAside(_)));
+        assert_eq!(names(&dir), ["bridges.rejected.json"]);
+        // And a file that is not JSON at all is unreadable, list or not.
+        std::fs::write(store.path(), "[1, 2").unwrap();
+        assert!(matches!(store.load_with(|_, _| Ok(())), Loaded::SetAside(SetAside { reason: Reason::Unreadable(_), .. })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_store_makes_a_file_only_this_user_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("private");
+        let (open, private) = (Store::new(dir.join("open.json"), 1), Store::new(dir.join("keys.json"), 1).private());
+        for store in [&open, &private] {
+            store.save(&Working::default()).unwrap();
+            store.save(&Working::default()).unwrap();
+        }
+        let mode = |s: &Store| std::fs::metadata(s.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&private), 0o600);
+        // An ordinary store leaves the mode to the system (its umask).
+        let _ = mode(&open);
+        assert_eq!(names(&dir), ["keys.json", "open.json"], "no temporary file is left");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
