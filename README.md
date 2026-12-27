@@ -14,13 +14,28 @@ The code the Airsplice tools share: [Player](https://github.com/airsplice/player
 | `airsplice-memory` | Keeps an app from holding several times the memory it uses: large blocks go straight back to the system, and a save hands back what it took. |
 | `airsplice-midi` | MIDI in and out through CoreMIDI, the ALSA sequencer and WinMM: every input listened to, outputs by name, a virtual source. |
 | `airsplice-omt` | OMT (Open Media Transport): sending, receiving, discovery and the VMX codec's planes, encoder and decoder. A sender keeps 64 connections at most and closes one that asks for nothing within 10 seconds. |
+| `airsplice-package` | Draws an app's icons from its `assets/icon.svg` and packages a release: a macOS app bundle, or a Linux `bin` and `share` tree with a desktop entry. Each tool's `xtask` calls it with its own names. |
 | `airsplice-remote` | Remote control messages: OSC read and written, MIDI Show Control read and written from text. |
 | `airsplice-syphon` | Syphon on macOS without the Syphon framework: a server and a client. |
 | `airsplice-spout` | Spout 2 on Windows without the Spout SDK: a sender, a receiver and the list of senders. Its errors are its own type. |
 | `airsplice-ui` | What the apps' windows share, on GPUI: the palette, the icons, the small components, and covering a screen with an output. |
 
-`vendor/xattr` is a patched copy of someone else's crate that every tool
-with a window needs on Linux; `vendor/xattr/PATCHED.md` says why.
+`vendor` holds patched copies of other people's crates, each with a
+`PATCHED.md` saying what was changed and why:
+
+| Crate | Why |
+|---|---|
+| `xattr` | Every tool with a window needs it on Linux. |
+| `gpui` | Draws 4:2:0 video on the GPU on Linux; stock GPUI does so only on macOS. Every tool is built on this copy. |
+| `blade-graphics` | Lets GPUI import a hardware decoder's buffers. |
+
+A tool takes them in its `[patch.crates-io]`:
+
+```toml
+gpui = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+blade-graphics = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+xattr = { git = "https://github.com/airsplice/common", tag = "v0.3.0" }
+```
 
 ## Using a crate
 
@@ -83,6 +98,20 @@ A tool that moves to 0.2.0:
 - `Store::load_with` hands a file that is JSON but not an object (a bare
   list, from before these files had versions) to the reader as version 1,
   where it used to set it aside.
+
+## What 0.3.0 adds
+
+- `airsplice-package`, which replaces the copy of `xtask/src/package.rs`
+  each tool carried.
+- `vendor/gpui` and `vendor/blade-graphics`, moved here from Player so
+  that every tool is built on the same GPUI.
+- `airsplice-omt`: `Receiver::connect_planes` hands pictures over as the
+  planes they were decoded to (`Received::Planes`), for a receiver that
+  draws planes. `Received` has that new variant, so a `match` on it needs
+  an arm for it.
+- `airsplice-file`: `Store::keyed` keeps the store's version under a key
+  other than `version`, for a document that may have a `version` of its
+  own.
 
 ## The fixture library
 

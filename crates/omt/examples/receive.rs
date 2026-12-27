@@ -40,7 +40,7 @@ fn main() {
             tally.size = (width, height);
         }
         Received::Connected(connected) => println!("{}", if connected { "connected" } else { "not connected" }),
-        Received::Sound { .. } => {}
+        Received::Sound { .. } | Received::Planes { .. } => {}
     });
     let every = Duration::from_secs(2);
     loop {

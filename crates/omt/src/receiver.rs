@@ -18,6 +18,9 @@ use crate::vmx;
 pub enum Received {
     /// A picture, BGRA rows packed, and the sender's timestamp (100 ns).
     Picture { width: usize, height: usize, bgra: Vec<u8>, rate: (i32, i32), ticks: i64 },
+    /// A picture as it was decoded (BT.709 limited range, 4:2:2, with its
+    /// alpha plane if it has one), for a receiver that asked for planes.
+    Planes { planes: vmx::Planes, rate: (i32, i32), ticks: i64 },
     /// Interleaved stereo at `rate`, and its timestamp.
     Sound { rate: u32, stereo: Vec<f32>, ticks: i64 },
     /// Connected (true) or lost (false).
@@ -36,6 +39,17 @@ impl Receiver {
     /// what arrives to `on`, from the receiver's threads. With `sound`, a
     /// second connection takes its sound.
     pub fn connect(addrs: Vec<SocketAddr>, sound: bool, on: impl Fn(Received) + Send + Sync + 'static) -> Receiver {
+        Receiver::start(addrs, sound, false, on)
+    }
+
+    /// As [`Receiver::connect`], but pictures arrive as
+    /// [`Received::Planes`], not converted to BGRA: for a receiver that
+    /// draws planes, which the conversion would only cost.
+    pub fn connect_planes(addrs: Vec<SocketAddr>, sound: bool, on: impl Fn(Received) + Send + Sync + 'static) -> Receiver {
+        Receiver::start(addrs, sound, true, on)
+    }
+
+    fn start(addrs: Vec<SocketAddr>, sound: bool, planes: bool, on: impl Fn(Received) + Send + Sync + 'static) -> Receiver {
         let stop = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(Mutex::new(Vec::new()));
         let on = Arc::new(on);
@@ -49,7 +63,7 @@ impl Receiver {
             threads.push(
                 std::thread::Builder::new()
                     .name(if kind == VIDEO { "omt-video" } else { "omt-audio" }.into())
-                    .spawn(move || run(kind, &commands, &addrs, &stop, &streams, &*on))
+                    .spawn(move || run(kind, &commands, &addrs, &stop, &streams, planes, &*on))
                     .expect("starting an OMT receiver thread"),
             );
         }
@@ -57,7 +71,7 @@ impl Receiver {
     }
 }
 
-fn run(kind: u8, commands: &[&str], addrs: &[SocketAddr], stop: &AtomicBool, streams: &Mutex<Vec<TcpStream>>, on: &(dyn Fn(Received) + Send + Sync)) {
+fn run(kind: u8, commands: &[&str], addrs: &[SocketAddr], stop: &AtomicBool, streams: &Mutex<Vec<TcpStream>>, planes: bool, on: &(dyn Fn(Received) + Send + Sync)) {
     while !stop.load(Ordering::Relaxed) {
         let stream = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok());
         if let Some(mut stream) = stream {
@@ -70,7 +84,7 @@ fn run(kind: u8, commands: &[&str], addrs: &[SocketAddr], stop: &AtomicBool, str
                 if kind == VIDEO {
                     on(Received::Connected(true));
                 }
-                read(&mut stream, stop, on);
+                read(&mut stream, stop, planes, on);
                 if kind == VIDEO {
                     on(Received::Connected(false));
                 }
@@ -90,7 +104,7 @@ fn run(kind: u8, commands: &[&str], addrs: &[SocketAddr], stop: &AtomicBool, str
     }
 }
 
-fn read(stream: &mut TcpStream, stop: &AtomicBool, on: &(dyn Fn(Received) + Send + Sync)) {
+fn read(stream: &mut TcpStream, stop: &AtomicBool, as_planes: bool, on: &(dyn Fn(Received) + Send + Sync)) {
     while !stop.load(Ordering::Relaxed) {
         let Some(frame) = wire::read_frame(stream) else { return };
         match frame.kind {
@@ -100,6 +114,7 @@ fn read(stream: &mut TcpStream, stop: &AtomicBool, on: &(dyn Fn(Received) + Send
                     continue;
                 }
                 match vmx::decode_alpha(v.vmx, v.width, v.height, v.flags & wire::ALPHA_FLAG != 0) {
+                    Some(planes) if as_planes => on(Received::Planes { planes, rate: v.rate, ticks: frame.ticks }),
                     Some(planes) => on(Received::Picture { width: v.width, height: v.height, bgra: vmx::bgra_from_planes(&planes), rate: v.rate, ticks: frame.ticks }),
                     None => log::debug!("OMT: a {}x{} frame did not decode", v.width, v.height),
                 }
@@ -152,7 +167,7 @@ mod tests {
                 match r {
                     Received::Picture { width, height, bgra, rate, .. } => picture = Some((width, height, bgra[..4].to_vec(), rate)),
                     Received::Sound { rate, stereo, .. } => sound = Some((rate, stereo)),
-                    Received::Connected(_) => {}
+                    Received::Connected(_) | Received::Planes { .. } => {}
                 }
             }
         }
@@ -179,5 +194,32 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "no picture");
         }
+    }
+
+    #[test]
+    fn a_receiver_that_asks_for_planes_is_given_them_as_decoded() {
+        let mut sender = Sender::start("Test", 46420..=46520, false).unwrap();
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let addr = SocketAddr::from(([127, 0, 0, 1], sender.port()));
+        let _receiver = Receiver::connect_planes(vec![addr], false, move |r| drop(tx.lock().unwrap().send(r)));
+        let bgra = [0u8, 0, 255, 255].repeat(64 * 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            sender.picture(crate::sender::Image::opaque(64, 32, &bgra), 30.0, Instant::now());
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Received::Planes { planes, rate, .. }) => {
+                    assert_eq!((planes.width, planes.height, rate), (64, 32, (30, 1)));
+                    assert_eq!((planes.y.len(), planes.cb.len(), planes.cr.len(), planes.a.is_none()), (64 * 32, 32 * 32, 32 * 32, true));
+                    // Red comes back red through the crate's own conversion.
+                    let px = vmx::bgra_from_planes(&planes);
+                    assert!(px[0] < 12 && px[1] < 12 && px[2] > 243, "{:?}", &px[..4]);
+                    return;
+                }
+                Ok(Received::Picture { .. }) => panic!("a picture as BGRA"),
+                _ => {}
+            }
+        }
+        panic!("no picture");
     }
 }
