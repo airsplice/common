@@ -267,6 +267,22 @@ impl Store {
     }
 }
 
+/// Names a folder to keep every tool's settings in, in place of the
+/// system's. For tests that run the tools: on Windows the system's folder
+/// cannot be moved by changing the environment, as `HOME` moves it elsewhere.
+pub const CONFIG_DIR_VAR: &str = "AIRSPLICE_CONFIG_DIR";
+
+/// The folder the tools keep their settings folders in: the one
+/// `AIRSPLICE_CONFIG_DIR` names when it is set, or else `system` (what the
+/// system says, `dirs::config_dir()`).
+pub fn config_dir(system: Option<PathBuf>) -> Option<PathBuf> {
+    chosen_config_dir(std::env::var_os(CONFIG_DIR_VAR), system)
+}
+
+fn chosen_config_dir(named: Option<std::ffi::OsString>, system: Option<PathBuf>) -> Option<PathBuf> {
+    named.filter(|n| !n.is_empty()).map(PathBuf::from).or(system)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +504,14 @@ mod tests {
         assert!(matches!(store.load::<serde_json::Value>(), Loaded::SetAside(a) if a.reason == Reason::Newer { version: 3, newest: 2 }));
         assert_eq!(store.save(&serde_json::json!({"kept_as": 1})).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_named_settings_folder_is_used_in_place_of_the_systems() {
+        let system = Some(PathBuf::from("/home/someone/.config"));
+        assert_eq!(chosen_config_dir(None, system.clone()), system);
+        assert_eq!(chosen_config_dir(Some("".into()), system.clone()), system, "set but empty is not a folder");
+        assert_eq!(chosen_config_dir(Some("/tmp/run/settings".into()), system), Some(PathBuf::from("/tmp/run/settings")));
+        assert_eq!(chosen_config_dir(Some("/tmp/run/settings".into()), None), Some(PathBuf::from("/tmp/run/settings")));
     }
 }
