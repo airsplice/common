@@ -17,3 +17,7 @@ mdns-sd = { version = "=0.21.7", default-features = false, features = ["logging"
 [target.'cfg(unix)'.dependencies]
 # The computer's name.
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# A listener for IPv6 and IPv4 together, which std cannot ask for.
+socket2 = "0.6"

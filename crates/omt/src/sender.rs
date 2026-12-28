@@ -174,6 +174,37 @@ pub struct Sender {
     epoch: Instant,
 }
 
+/// A listener on every address of this computer at `port`, IPv6 and IPv4
+/// together where it has IPv6.
+#[cfg(not(windows))]
+fn listen(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).or_else(|_| TcpListener::bind(("0.0.0.0", port)))
+}
+
+/// A listener on every address of this computer at `port`, IPv6 and IPv4
+/// together where it has IPv6. Windows makes an IPv6 listener IPv6 only
+/// unless it is asked not to, and then lets a second sender take the same
+/// port for IPv4: two senders on one port, each reached by half of the
+/// receivers. So the listener is made for both, and a port in use is not
+/// tried again for IPv4 alone.
+#[cfg(windows)]
+fn listen(port: u16) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let both = Socket::new(Domain::IPV6, Type::STREAM, None).and_then(|socket| {
+        socket.set_only_v6(false)?;
+        Ok(socket)
+    });
+    match both {
+        Ok(socket) => {
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+            socket.listen(128)?;
+            Ok(socket.into())
+        }
+        // No IPv6 on this computer.
+        Err(_) => TcpListener::bind(("0.0.0.0", port)),
+    }
+}
+
 impl Sender {
     /// Listen on the first free port in `ports` as `name` (receivers list
     /// `HOSTNAME (name)`); announce it by DNS-SD when `announce`.
@@ -184,7 +215,7 @@ impl Sender {
     fn start_with(name: &str, ports: std::ops::RangeInclusive<u16>, announce: bool, limits: Limits) -> Result<Sender> {
         let listener = ports
             .clone()
-            .find_map(|p| TcpListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p))).or_else(|_| TcpListener::bind(("0.0.0.0", p))).ok())
+            .find_map(|p| listen(p).ok())
             .with_context(|| format!("No free port from {} to {}", ports.start(), ports.end()))?;
         Sender::on(listener, name, announce, limits)
     }
@@ -727,6 +758,15 @@ mod tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    #[test]
+    fn a_port_is_one_senders_for_ipv4_and_ipv6_alike() {
+        let free = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap().local_addr().unwrap().port();
+        let first = listen(free).unwrap();
+        assert!(listen(free).is_err(), "a second listener took a port in use");
+        assert!(TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, free).into(), Duration::from_secs(2)).is_ok(), "IPv4 did not reach the listener");
+        drop(first);
     }
 
     #[test]
