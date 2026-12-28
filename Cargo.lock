@@ -50,7 +50,7 @@ version = "0.2.0"
 
 [[package]]
 name = "airsplice-file"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "airsplice-memory",
  "serde",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "airsplice-spout"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows 0.62.2",
 ]

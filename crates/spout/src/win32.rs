@@ -44,6 +44,11 @@ impl Drop for Handle {
     }
 }
 
+// A handle names a kernel object for the whole process, so it can be used
+// and closed from any thread. A mutex belongs to the thread that waited for
+// it, and each is waited for and released inside one call.
+unsafe impl Send for Handle {}
+
 /// Wait for a mutex; one left by a process that crashed is ours now.
 fn lock(mutex: &Handle) -> bool {
     let r = unsafe { WaitForSingleObject(mutex.0, LOCK_MS) };
@@ -64,6 +69,11 @@ struct Shared {
     len: usize,
     mutex: Handle,
 }
+
+// The view is mapped for the whole process and only this owns it, so it can
+// move to another thread; it is read and written through `&mut` or under
+// its mutex.
+unsafe impl Send for Shared {}
 
 impl Shared {
     /// Create `name` with `size` bytes, or open it at whatever size it has.
