@@ -9,6 +9,7 @@ use std::env;
 fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+    println!("cargo::rustc-check-cfg=cfg(shaders_at_startup)");
 
     #[cfg(any(
         not(any(target_os = "macos", target_os = "windows")),
@@ -24,6 +25,14 @@ fn main() {
         Ok("windows") => {
             #[cfg(target_os = "windows")]
             windows::build();
+            // Airsplice: built for Windows on another system, where there
+            // is no fxc.exe. The shaders are compiled as the app starts.
+            #[cfg(not(target_os = "windows"))]
+            {
+                println!("cargo::rustc-cfg=shaders_at_startup");
+                #[cfg(feature = "windows-manifest")]
+                embed_manifest_without_rc();
+            }
         }
         _ => (),
     };
@@ -243,6 +252,39 @@ mod macos {
             process::exit(1);
         }
     }
+}
+
+/// Airsplice: the Windows manifest, linked into a build made on another
+/// system, which has no resource compiler. Without it Windows loads the
+/// old common controls and the app stops as it starts. The file written
+/// is a compiled resource file holding the manifest alone, under a name
+/// the linker is given as a library, as `embed-resource` does on Windows.
+#[cfg(all(not(target_os = "windows"), feature = "windows-manifest"))]
+fn embed_manifest_without_rc() {
+    let manifest = "resources/windows/gpui.manifest.xml";
+    println!("cargo:rerun-if-changed={manifest}");
+    let xml = std::fs::read(manifest).expect("reading the Windows manifest");
+    let header = |size: u32, kind: u16, name: u16, flags: u16, language: u16| {
+        let mut h = Vec::new();
+        h.extend(size.to_le_bytes());
+        h.extend(32u32.to_le_bytes());
+        h.extend([0xFFFFu16, kind, 0xFFFF, name].iter().flat_map(|w| w.to_le_bytes()));
+        h.extend(0u32.to_le_bytes());
+        h.extend(flags.to_le_bytes());
+        h.extend(language.to_le_bytes());
+        h.extend([0u8; 8]);
+        h
+    };
+    // The empty entry every resource file opens with, then RT_MANIFEST
+    // (24) number 1, padded to four bytes.
+    let mut res = header(0, 0, 0, 0, 0);
+    res.extend(header(xml.len() as u32, 24, 1, 0x1030, 0x0409));
+    res.extend(&xml);
+    res.resize(res.len().next_multiple_of(4), 0);
+    let out = env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/gpui_manifest.lib"), res).expect("writing the manifest resource");
+    println!("cargo::rustc-link-search=native={out}");
+    println!("cargo::rustc-link-lib=dylib=gpui_manifest");
 }
 
 #[cfg(target_os = "windows")]
