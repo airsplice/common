@@ -50,6 +50,151 @@ pub(crate) struct DirectXRenderer {
     surface_textures: Vec<SurfaceTextures>,
     /// How many pictures this frame has drawn so far.
     surfaces_drawn: usize,
+    /// The GPU's timing of one picture's upscaling, until it comes back.
+    upscale_timing: Option<UpscaleTiming>,
+    /// Upscalings timed over their budget in a row.
+    upscale_slow: u32,
+}
+
+/// RCAS strength in stops (0 is the sharpest); AMD's suggested default.
+const FSR_SHARPNESS_STOPS: f32 = 0.2;
+/// Timed upscalings over budget in a row before upscaling reports itself
+/// too slow.
+const UPSCALE_SLOW_FRAMES: u32 = 10;
+
+/// A texture a pass draws into and the next reads.
+struct UpscaleTarget {
+    _texture: ID3D11Texture2D,
+    target: [Option<ID3D11RenderTargetView>; 1],
+    view: [Option<ID3D11ShaderResourceView>; 1],
+    viewport: [D3D11_VIEWPORT; 1],
+}
+
+impl UpscaleTarget {
+    fn new(device: &ID3D11Device, (width, height): (u32, u32)) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+        let texture = texture.context("no texture to upscale into")?;
+        let (mut target, mut view) = (None, None);
+        unsafe {
+            device.CreateRenderTargetView(&texture, None, Some(&mut target))?;
+            device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        }
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: width as f32,
+            Height: height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        Ok(Self { _texture: texture, target: [target], view: [view], viewport: [viewport] })
+    }
+}
+
+/// A picture upscaled: RGB at its own size, then EASU's and RCAS's output
+/// at the size it is upscaled to.
+struct Upscaled {
+    to: (u32, u32),
+    rgb: UpscaleTarget,
+    easu: UpscaleTarget,
+    out: UpscaleTarget,
+}
+
+impl Upscaled {
+    fn new(device: &ID3D11Device, from: (u32, u32), to: (u32, u32)) -> Result<Self> {
+        Ok(Self {
+            to,
+            rgb: UpscaleTarget::new(device, from)?,
+            easu: UpscaleTarget::new(device, to)?,
+            out: UpscaleTarget::new(device, to)?,
+        })
+    }
+}
+
+/// One upscaling pass, as its shader reads it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct UpscalePass {
+    in_size: [u32; 2],
+    out_size: [u32; 2],
+    /// RCAS strength: 2^-stops, 1.0 the sharpest.
+    sharpness: f32,
+    pad: [f32; 3],
+    /// Columns mapping (Y, Cb, Cr, 1) to (R, G, B, 1).
+    ycbcr_to_rgb: [[f32; 4]; 4],
+}
+
+/// The GPU's clock read before and after one picture's upscaling, and whom
+/// to tell if it took too long.
+struct UpscaleTiming {
+    disjoint: ID3D11Query,
+    start: ID3D11Query,
+    end: ID3D11Query,
+    sink: Arc<dyn crate::Upscale>,
+    budget: std::time::Duration,
+}
+
+impl UpscaleTiming {
+    /// Start timing: the clock is read as the GPU reaches this point.
+    fn begin(devices: &DirectXRendererDevices, sink: Arc<dyn crate::Upscale>, budget: std::time::Duration) -> Result<Self> {
+        let query = |kind: D3D11_QUERY| -> Result<ID3D11Query> {
+            let mut query = None;
+            unsafe { devices.device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut query)) }?;
+            query.context("no query to time upscaling with")
+        };
+        let timing = Self {
+            disjoint: query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+            start: query(D3D11_QUERY_TIMESTAMP)?,
+            end: query(D3D11_QUERY_TIMESTAMP)?,
+            sink,
+            budget,
+        };
+        unsafe {
+            devices.device_context.Begin(&timing.disjoint);
+            devices.device_context.End(&timing.start);
+        }
+        Ok(timing)
+    }
+
+    fn end(&self, context: &ID3D11DeviceContext) {
+        unsafe {
+            context.End(&self.end);
+            context.End(&self.disjoint);
+        }
+    }
+
+    /// How long it took, once the GPU has said: `None` until then, and
+    /// `Some(None)` if its clock was disturbed meanwhile.
+    fn took(&self, context: &ID3D11DeviceContext) -> Option<Option<std::time::Duration>> {
+        // An answer not ready yet leaves what it would fill in untouched.
+        let read = |query: &ID3D11Query| {
+            let mut ticks = 0u64;
+            let _ = unsafe { context.GetData(query, Some((&raw mut ticks).cast()), 8, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32) };
+            ticks
+        };
+        let mut disjoint = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        let size = std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32;
+        let _ = unsafe { context.GetData(&self.disjoint, Some((&raw mut disjoint).cast()), size, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32) };
+        let (start, end) = (read(&self.start), read(&self.end));
+        if disjoint.Frequency == 0 || start == 0 || end == 0 {
+            return None;
+        }
+        let steady = !disjoint.Disjoint.as_bool() && end >= start;
+        Some(steady.then(|| std::time::Duration::from_secs_f64((end - start) as f64 / disjoint.Frequency as f64)))
+    }
 }
 
 /// The textures holding one `YuvImage`: a new picture of the same size is
@@ -63,6 +208,8 @@ struct SurfaceTextures {
     cb_cr: ID3D11Texture2D,
     y_view: [Option<ID3D11ShaderResourceView>; 1],
     cb_cr_view: [Option<ID3D11ShaderResourceView>; 1],
+    /// Its picture upscaled, when drawn larger than it is.
+    upscaled: Option<Upscaled>,
 }
 
 impl SurfaceTextures {
@@ -89,7 +236,7 @@ impl SurfaceTextures {
         };
         let (y, y_view) = texture(width, height, DXGI_FORMAT_R8_UNORM)?;
         let (cb_cr, cb_cr_view) = texture(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R8G8_UNORM)?;
-        Ok(Self { source: 0, width, height, y, cb_cr, y_view, cb_cr_view })
+        Ok(Self { source: 0, width, height, y, cb_cr, y_view, cb_cr_view, upscaled: None })
     }
 }
 
@@ -140,6 +287,10 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
     surfaces: PipelineState<SurfaceSprite>,
+    surface_rgb: PipelineState<SurfaceSprite>,
+    upscale_to_rgb: PipelineState<UpscalePass>,
+    upscale_easu: PipelineState<UpscalePass>,
+    upscale_rcas: PipelineState<UpscalePass>,
 }
 
 struct DirectXGlobalElements {
@@ -223,6 +374,8 @@ impl DirectXRenderer {
             font_info: Self::get_font_info(),
             surface_textures: Vec::new(),
             surfaces_drawn: 0,
+            upscale_timing: None,
+            upscale_slow: 0,
         })
     }
 
@@ -293,6 +446,7 @@ impl DirectXRenderer {
 
             ManuallyDrop::drop(&mut self.resources);
             self.surface_textures.clear();
+            self.upscale_timing = None;
             self.devices.device_context.OMSetRenderTargets(None, None);
             self.devices.device_context.ClearState();
             self.devices.device_context.Flush();
@@ -346,6 +500,7 @@ impl DirectXRenderer {
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
         self.pre_draw()?;
         self.surfaces_drawn = 0;
+        self.check_upscale_time();
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
@@ -647,7 +802,8 @@ impl DirectXRenderer {
                 self.surface_textures.push(textures);
             }
             let textures = &mut self.surface_textures[slot];
-            if textures.source != yuv.id {
+            let fresh = textures.source != yuv.id;
+            if fresh {
                 unsafe {
                     let context = &self.devices.device_context;
                     context.UpdateSubresource(&textures.y, 0, None, (**y).as_ref().as_ptr().cast(), width, 0);
@@ -655,16 +811,22 @@ impl DirectXRenderer {
                 }
                 textures.source = yuv.id;
             }
+            let upscaled = self.upscale(slot, surface, fresh)?;
+            let textures = &self.surface_textures[slot];
             let sprite = SurfaceSprite {
                 bounds: surface.bounds,
                 content_mask: surface.content_mask.bounds,
                 ycbcr_to_rgb: surface.matrix,
             };
-            self.pipelines.surfaces.update_buffer(&self.devices.device, &self.devices.device_context, &[sprite])?;
+            let (pipeline, picture) = match textures.upscaled.as_ref().filter(|_| upscaled) {
+                Some(up) => (&mut self.pipelines.surface_rgb, &up.out.view),
+                None => (&mut self.pipelines.surfaces, &textures.y_view),
+            };
+            pipeline.update_buffer(&self.devices.device, &self.devices.device_context, &[sprite])?;
             unsafe { self.devices.device_context.PSSetShaderResources(2, Some(&textures.cb_cr_view)) };
-            self.pipelines.surfaces.draw_with_texture(
+            pipeline.draw_with_texture(
                 &self.devices.device_context,
-                &textures.y_view,
+                picture,
                 &self.resources.viewport,
                 &self.globals.global_params_buffer,
                 &self.globals.sampler,
@@ -672,6 +834,89 @@ impl DirectXRenderer {
             )?;
         }
         Ok(())
+    }
+
+    /// Upscale the picture in `surface_textures[slot]` for `surface` when it
+    /// is drawn larger than it is and its `Upscale` allows, reusing the last
+    /// result while neither the picture (`fresh`) nor the size changed.
+    /// Whether to draw the upscaled picture.
+    fn upscale(&mut self, slot: usize, surface: &PaintSurface, fresh: bool) -> Result<bool> {
+        let image = &surface.yuv;
+        let from = (image.width(), image.height());
+        let Some(sink) = image.upscale.clone() else {
+            return Ok(false);
+        };
+        let Some(budget) = sink.budget() else {
+            return Ok(false);
+        };
+        let drawn = (surface.bounds.size.width.0.round() as u32, surface.bounds.size.height.0.round() as u32);
+        let Some(to) = crate::upscale_target(from, drawn) else {
+            sink.report(crate::UpscaleReport::NotNeeded);
+            return Ok(false);
+        };
+        let textures = &mut self.surface_textures[slot];
+        let same_size = textures.upscaled.as_ref().is_some_and(|u| u.to == to);
+        if same_size && !fresh {
+            return Ok(true);
+        }
+        if !same_size {
+            textures.upscaled = None;
+            textures.upscaled = Some(Upscaled::new(&self.devices.device, from, to)?);
+        }
+        let up = textures.upscaled.as_ref().context("made above")?;
+        // One upscaling is timed at a time.
+        let timing = match self.upscale_timing {
+            None => UpscaleTiming::begin(&self.devices, sink.clone(), budget).log_err(),
+            Some(_) => None,
+        };
+        let context = &self.devices.device_context;
+        let pass = |sharpness: f32| UpscalePass {
+            in_size: [from.0, from.1],
+            out_size: [to.0, to.1],
+            sharpness,
+            pad: [0.0; 3],
+            ycbcr_to_rgb: image.matrix,
+        };
+        let pipelines = &mut self.pipelines;
+        for (pipeline, source, target, sharpness) in [
+            (&mut pipelines.upscale_to_rgb, &textures.y_view, &up.rgb, 1.0),
+            (&mut pipelines.upscale_easu, &up.rgb.view, &up.easu, 1.0),
+            (&mut pipelines.upscale_rcas, &up.easu.view, &up.out, (-FSR_SHARPNESS_STOPS).exp2()),
+        ] {
+            pipeline.update_buffer(&self.devices.device, context, &[pass(sharpness)])?;
+            unsafe {
+                context.OMSetRenderTargets(Some(&target.target), None);
+                context.PSSetShaderResources(2, Some(&textures.cb_cr_view));
+            }
+            pipeline.draw_with_texture(context, source, &target.viewport, &self.globals.global_params_buffer, &self.globals.sampler, 1)?;
+        }
+        unsafe { context.OMSetRenderTargets(Some(&self.resources.render_target_view), None) };
+        if let Some(timing) = timing {
+            timing.end(context);
+            self.upscale_timing = Some(timing);
+        }
+        sink.report(crate::UpscaleReport::Active { from, to });
+        Ok(true)
+    }
+
+    /// Compare the upscaling the GPU has just finished timing with its
+    /// budget; too many in a row over it and upscaling says it is too slow.
+    fn check_upscale_time(&mut self) {
+        let Some(took) = self.upscale_timing.as_ref().and_then(|t| t.took(&self.devices.device_context)) else {
+            return;
+        };
+        let Some(timing) = self.upscale_timing.take() else {
+            return;
+        };
+        let Some(took) = took else {
+            return;
+        };
+        self.upscale_slow = if took > timing.budget { self.upscale_slow + 1 } else { 0 };
+        if self.upscale_slow >= UPSCALE_SLOW_FRAMES {
+            log::warn!("upscaling too slow: {:.1} ms a picture, budget {:.1} ms", took.as_secs_f64() * 1e3, timing.budget.as_secs_f64() * 1e3);
+            self.upscale_slow = 0;
+            timing.sink.report(crate::UpscaleReport::TooSlow);
+        }
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
@@ -881,7 +1126,16 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
 
+        let surface_rgb = PipelineState::new(device, "surface_rgb_pipeline", ShaderModule::SurfaceRgb, 1, create_blend_state(device)?)?;
+        let upscale_to_rgb = PipelineState::new(device, "upscale_to_rgb_pipeline", ShaderModule::UpscaleToRgb, 1, create_blend_state(device)?)?;
+        let upscale_easu = PipelineState::new(device, "upscale_easu_pipeline", ShaderModule::UpscaleEasu, 1, create_blend_state(device)?)?;
+        let upscale_rcas = PipelineState::new(device, "upscale_rcas_pipeline", ShaderModule::UpscaleRcas, 1, create_blend_state(device)?)?;
+
         Ok(Self {
+            surface_rgb,
+            upscale_to_rgb,
+            upscale_easu,
+            upscale_rcas,
             surfaces,
             shadow_pipeline,
             quad_pipeline,
@@ -1517,6 +1771,10 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         PolychromeSprite,
         Surface,
+        SurfaceRgb,
+        UpscaleToRgb,
+        UpscaleEasu,
+        UpscaleRcas,
         EmojiRasterization,
     }
 
@@ -1590,6 +1848,22 @@ pub(crate) mod shader_resources {
                 ShaderModule::Surface => match target {
                     ShaderTarget::Vertex => SURFACE_VERTEX_BYTES,
                     ShaderTarget::Fragment => SURFACE_FRAGMENT_BYTES,
+                },
+                ShaderModule::SurfaceRgb => match target {
+                    ShaderTarget::Vertex => SURFACE_RGB_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SURFACE_RGB_FRAGMENT_BYTES,
+                },
+                ShaderModule::UpscaleToRgb => match target {
+                    ShaderTarget::Vertex => UPSCALE_TO_RGB_VERTEX_BYTES,
+                    ShaderTarget::Fragment => UPSCALE_TO_RGB_FRAGMENT_BYTES,
+                },
+                ShaderModule::UpscaleEasu => match target {
+                    ShaderTarget::Vertex => UPSCALE_EASU_VERTEX_BYTES,
+                    ShaderTarget::Fragment => UPSCALE_EASU_FRAGMENT_BYTES,
+                },
+                ShaderModule::UpscaleRcas => match target {
+                    ShaderTarget::Vertex => UPSCALE_RCAS_VERTEX_BYTES,
+                    ShaderTarget::Fragment => UPSCALE_RCAS_FRAGMENT_BYTES,
                 },
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
@@ -1727,6 +2001,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::Surface => "surface",
+                ShaderModule::SurfaceRgb => "surface_rgb",
+                ShaderModule::UpscaleToRgb => "upscale_to_rgb",
+                ShaderModule::UpscaleEasu => "upscale_easu",
+                ShaderModule::UpscaleRcas => "upscale_rcas",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }

@@ -51,9 +51,11 @@ Changed files:
 On Windows:
 
 - `src/platform/windows/directx_renderer.rs`, `shaders.hlsl`: the Direct3D
-  renderer draws a `YuvImage` too (8-bit planes only, no upscaling): its
-  planes go into two textures kept across frames, and the `surface`
-  shader converts them. Upstream's `draw_surfaces` there draws nothing.
+  renderer draws a `YuvImage` too (8-bit planes only): its planes go into
+  two textures kept across frames, and the `surface` shader converts
+  them. Upstream's `draw_surfaces` there draws nothing. Drawn larger than
+  it is, a picture is upscaled as on Linux (FSR 1), here in three pixel
+  shader passes, timed against its budget with timestamp queries.
 - `build.rs`, `directx_renderer.rs`: built for Windows on another system,
   where there is no `fxc.exe`, the shaders' source is carried in the
   program and compiled when it starts (`cfg(shaders_at_startup)`), and

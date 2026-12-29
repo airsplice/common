@@ -1237,17 +1237,18 @@ float4 sample_y_cb_cr(float2 at, float2 size) {
 float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
     SurfaceSprite sprite = surfaces[input.sprite_id];
     float2 at = input.texture_position;
-    float2 size;
-    t_sprite.GetDimensions(size.x, size.y);
+    float width, height;
+    t_sprite.GetDimensions(width, height);
+    float2 size = float2(width, height);
     // How far the picture moves per screen pixel. Shrunk more than 2x, one
     // bilinear tap would skip texels (aliasing), so four taps a quarter of
     // that apart average a box of them instead.
-    float2 step = fwidth(at);
-    float2 texels = step * size;
+    float2 per_pixel = fwidth(at);
+    float2 texels = per_pixel * size;
 
     float4 y_cb_cr = sample_y_cb_cr(at, size);
     if (max(texels.x, texels.y) > 2.0) {
-        float2 q = 0.25 * step;
+        float2 q = 0.25 * per_pixel;
         y_cb_cr = 0.25 * (sample_y_cb_cr(at + float2(-q.x, -q.y), size)
             + sample_y_cb_cr(at + float2(q.x, -q.y), size)
             + sample_y_cb_cr(at + float2(-q.x, q.y), size)
@@ -1257,4 +1258,266 @@ float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
     // The matrix's alpha term carries the element's opacity.
     float4 color = mul(sprite.ycbcr_to_rgb, y_cb_cr);
     return float4(saturate(color.rgb), color.a);
+}
+
+// A picture already in RGB (upscaled), drawn at the element's opacity.
+SurfaceVertexOutput surface_rgb_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+    return surface_vertex(vertex_id, sprite_id);
+}
+
+float4 surface_rgb_fragment(SurfaceFragmentInput input): SV_Target {
+    SurfaceSprite sprite = surfaces[input.sprite_id];
+    float width, height;
+    t_sprite.GetDimensions(width, height);
+    float2 size = float2(width, height);
+    float2 at = clamp(input.texture_position, 0.5 / size, 1.0 - 0.5 / size);
+    return float4(t_sprite.SampleLevel(s_sprite, at, 0.0).rgb, sprite.ycbcr_to_rgb[3][3]);
+}
+
+/*
+**
+**              Video drawn larger than it is: converted to RGB at its own
+**              size, then upscaled with AMD FidelityFX Super Resolution 1.0
+**              (EASU, edge-adaptive spatial upsampling, then RCAS, robust
+**              contrast-adaptive sharpening), ported from ffx_fsr1.h. Each
+**              pass draws a quad over its whole target.
+**
+**  Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+**  Released under the MIT License:
+**
+**  Permission is hereby granted, free of charge, to any person obtaining a
+**  copy of this software and associated documentation files (the
+**  "Software"), to deal in the Software without restriction, including
+**  without limitation the rights to use, copy, modify, merge, publish,
+**  distribute, sublicense, and/or sell copies of the Software, and to permit
+**  persons to whom the Software is furnished to do so, subject to the
+**  following conditions:
+**
+**  The above copyright notice and this permission notice shall be included
+**  in all copies or substantial portions of the Software.
+**
+**  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+**  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+**  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+**  NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+**  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+**  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+**  USE OR OTHER DEALINGS IN THE SOFTWARE.
+**
+**  Both FSR passes work on gamma-encoded (perceptual) colour, as FSR 1
+**  expects for 8-bit content.
+**
+*/
+
+struct UpscalePass {
+    uint2 in_size;
+    uint2 out_size;
+    // RCAS strength: 2^-stops, 1.0 the sharpest.
+    float sharpness;
+    float3 pad;
+    // Columns mapping (Y, Cb, Cr, 1) to (R, G, B, 1).
+    float4x4 ycbcr_to_rgb;
+};
+
+StructuredBuffer<UpscalePass> upscale_passes: register(t1);
+
+float4 upscale_quad(uint vertex_id) {
+    float2 corner = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    return float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+}
+
+// The source of a pass is in the sprite texture's slot.
+float3 upscale_load(int2 c) {
+    uint w, h;
+    t_sprite.GetDimensions(w, h);
+    return t_sprite.Load(int3(clamp(c, int2(0, 0), int2(w, h) - 1), 0)).rgb;
+}
+
+float fsr_luma(float3 c) {
+    return c.b * 0.5 + (c.r * 0.5 + c.g);
+}
+
+float rcp_or_zero(float x) {
+    return x > 0.0 ? 1.0 / x : 0.0;
+}
+
+// --- YUV to RGB at the picture's own size --- //
+
+float4 upscale_to_rgb_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return upscale_quad(vertex_id);
+}
+
+float4 upscale_to_rgb_fragment(float4 position: SV_Position): SV_Target {
+    UpscalePass params = upscale_passes[0];
+    float y = t_sprite.Load(int3(int2(position.xy), 0)).r;
+    // Chroma at this pixel's place in the half-size plane.
+    float2 at = position.xy / float2(params.in_size);
+    float2 cb_cr = t_cb_cr.SampleLevel(s_sprite, at, 0.0).rg;
+    float4 color = mul(params.ycbcr_to_rgb, float4(y, cb_cr, 1.0));
+    return float4(saturate(color.rgb), 1.0);
+}
+
+// --- EASU --- //
+
+// Accumulates edge direction and length for one of the four bilinear
+// corners around the sample point, weighted by that corner's bilinear
+// weight. A is above the corner, B left, C the corner, D right, E below.
+void easu_set(inout float2 dir, inout float len, float w, float l_a, float l_b, float l_c, float l_d, float l_e) {
+    float dc = l_d - l_c;
+    float cb = l_c - l_b;
+    float len_x = rcp_or_zero(max(abs(dc), abs(cb)));
+    float dir_x = l_d - l_b;
+    dir.x += dir_x * w;
+    len_x = saturate(abs(dir_x) * len_x);
+    len_x *= len_x;
+    len += len_x * w;
+
+    float ec = l_e - l_c;
+    float ca = l_c - l_a;
+    float len_y = rcp_or_zero(max(abs(ec), abs(ca)));
+    float dir_y = l_e - l_a;
+    dir.y += dir_y * w;
+    len_y = saturate(abs(dir_y) * len_y);
+    len_y *= len_y;
+    len += len_y * w;
+}
+
+// One tap of the approximated, edge-stretched Lanczos 2 kernel.
+void easu_tap(inout float3 acc, inout float acc_w, float2 off, float2 dir, float2 len2, float lob, float clp, float3 c) {
+    // Rotate the offset into the edge's frame, then stretch it.
+    float2 v = float2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x);
+    v *= len2;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    // (25/16 * (2/5 * x^2 - 1)^2 - (25/16 - 1)) * (lob * x^2 - 1)^2
+    float w_b = 2.0 / 5.0 * d2 - 1.0;
+    float w_a = lob * d2 - 1.0;
+    w_b *= w_b;
+    w_a *= w_a;
+    w_b = 25.0 / 16.0 * w_b - (25.0 / 16.0 - 1.0);
+    float w = w_b * w_a;
+    acc += c * w;
+    acc_w += w;
+}
+
+float4 upscale_easu_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return upscale_quad(vertex_id);
+}
+
+float4 upscale_easu_fragment(float4 position: SV_Position): SV_Target {
+    UpscalePass params = upscale_passes[0];
+    float2 scale = float2(params.in_size) / float2(params.out_size);
+    // `position` is the pixel's centre.
+    float2 pp = position.xy * scale - 0.5;
+    float2 fp = floor(pp);
+    pp -= fp;
+    int2 o = int2(fp);
+
+    // The 12-tap footprint around the sample point:
+    //     b c
+    //   e f g h
+    //   i j k l
+    //     n o
+    float3 b = upscale_load(o + int2(0, -1));
+    float3 c = upscale_load(o + int2(1, -1));
+    float3 e = upscale_load(o + int2(-1, 0));
+    float3 f = upscale_load(o);
+    float3 g = upscale_load(o + int2(1, 0));
+    float3 h = upscale_load(o + int2(2, 0));
+    float3 i = upscale_load(o + int2(-1, 1));
+    float3 j = upscale_load(o + int2(0, 1));
+    float3 k = upscale_load(o + int2(1, 1));
+    float3 l = upscale_load(o + int2(2, 1));
+    float3 n = upscale_load(o + int2(0, 2));
+    float3 oo = upscale_load(o + int2(1, 2));
+
+    float b_l = fsr_luma(b);
+    float c_l = fsr_luma(c);
+    float e_l = fsr_luma(e);
+    float f_l = fsr_luma(f);
+    float g_l = fsr_luma(g);
+    float h_l = fsr_luma(h);
+    float i_l = fsr_luma(i);
+    float j_l = fsr_luma(j);
+    float k_l = fsr_luma(k);
+    float l_l = fsr_luma(l);
+    float n_l = fsr_luma(n);
+    float o_l = fsr_luma(oo);
+
+    float2 dir = float2(0.0, 0.0);
+    float len = 0.0;
+    easu_set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), b_l, e_l, f_l, g_l, j_l);
+    easu_set(dir, len, pp.x * (1.0 - pp.y), c_l, f_l, g_l, h_l, k_l);
+    easu_set(dir, len, (1.0 - pp.x) * pp.y, f_l, i_l, j_l, k_l, n_l);
+    easu_set(dir, len, pp.x * pp.y, g_l, j_l, k_l, l_l, o_l);
+
+    // Normalise the direction; no gradient at all means "horizontal".
+    float2 dir2 = dir * dir;
+    float dir_r2 = dir2.x + dir2.y;
+    bool flat = dir_r2 < 1.0 / 32768.0;
+    float dir_r = flat ? 1.0 : rsqrt(dir_r2);
+    dir.x = flat ? 1.0 : dir.x;
+    dir *= dir_r;
+
+    // Edge strength shapes the kernel: stretched along strong edges,
+    // and with a sharper negative lobe.
+    len = len * 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float acc_w = 0.0;
+    easu_tap(acc, acc_w, float2(0.0, -1.0) - pp, dir, len2, lob, clp, b);
+    easu_tap(acc, acc_w, float2(1.0, -1.0) - pp, dir, len2, lob, clp, c);
+    easu_tap(acc, acc_w, float2(-1.0, 1.0) - pp, dir, len2, lob, clp, i);
+    easu_tap(acc, acc_w, float2(0.0, 1.0) - pp, dir, len2, lob, clp, j);
+    easu_tap(acc, acc_w, float2(0.0, 0.0) - pp, dir, len2, lob, clp, f);
+    easu_tap(acc, acc_w, float2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);
+    easu_tap(acc, acc_w, float2(1.0, 1.0) - pp, dir, len2, lob, clp, k);
+    easu_tap(acc, acc_w, float2(2.0, 1.0) - pp, dir, len2, lob, clp, l);
+    easu_tap(acc, acc_w, float2(2.0, 0.0) - pp, dir, len2, lob, clp, h);
+    easu_tap(acc, acc_w, float2(1.0, 0.0) - pp, dir, len2, lob, clp, g);
+    easu_tap(acc, acc_w, float2(1.0, 2.0) - pp, dir, len2, lob, clp, oo);
+    easu_tap(acc, acc_w, float2(0.0, 2.0) - pp, dir, len2, lob, clp, n);
+
+    // De-ring: stay within the four nearest source pixels.
+    float3 mn = min(min(f, g), min(j, k));
+    float3 mx = max(max(f, g), max(j, k));
+    float3 filtered = acc_w > 0.0 ? acc / acc_w : f;
+    return float4(clamp(filtered, mn, mx), 1.0);
+}
+
+// --- RCAS --- //
+
+// The most sharpening RCAS applies, so it never rings: 1/4 - 1/16.
+static const float RCAS_LIMIT = 0.1875;
+
+float4 upscale_rcas_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return upscale_quad(vertex_id);
+}
+
+float4 upscale_rcas_fragment(float4 position: SV_Position): SV_Target {
+    UpscalePass params = upscale_passes[0];
+    int2 s = int2(position.xy);
+    //   b
+    // d e f
+    //   h
+    float3 b = upscale_load(s + int2(0, -1));
+    float3 d = upscale_load(s + int2(-1, 0));
+    float3 e = upscale_load(s);
+    float3 f = upscale_load(s + int2(1, 0));
+    float3 h = upscale_load(s + int2(0, 1));
+
+    float3 mn4 = min(min(b, d), min(f, h));
+    float3 mx4 = max(max(b, d), max(f, h));
+    // The strongest negative lobe that keeps the result in [0, 1] for
+    // each channel; the guards stand in for FSR's infinite reciprocals.
+    float3 hit_min = min(mn4, e) / max(4.0 * mx4, 1.0 / 65536.0);
+    float3 hit_max = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1.0 / 65536.0);
+    float3 lobe_rgb = max(-hit_min, hit_max);
+    float lobe = max(-RCAS_LIMIT, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * params.sharpness;
+    float3 pix = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    return float4(saturate(pix), 1.0);
 }
