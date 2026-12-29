@@ -95,6 +95,20 @@ pub fn with_section_version(version: u64, map: Mapping) -> Mapping {
     out
 }
 
+/// `path` made absolute with its links followed, as `fs::canonicalize`
+/// does, without the `\\?\` Windows puts in front of the result: a path
+/// with it takes no forward slashes and no `..`, which the tools join onto
+/// the paths they hold, and it is not a path anyone would recognise when
+/// shown or saved in a file.
+pub fn canonical(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")).filter(|rest| !rest.starts_with("UNC")) {
+        return Ok(std::path::PathBuf::from(rest));
+    }
+    Ok(path)
+}
+
 /// Whether `path` has the `.airsplice` extension.
 pub fn is_airsplice_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
