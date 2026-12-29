@@ -65,6 +65,32 @@ fn named(host: &str, name: &str) -> String {
     format!("{host} ({name})").chars().take(63).collect()
 }
 
+/// The most worker threads pictures are coded and drawn on.
+const WORKERS: usize = 8;
+
+/// Hold the worker pool that pictures are coded on (rayon's, which a
+/// program's own picture work shares) to [`WORKERS`] threads on a computer
+/// with more cores. Call it once, as the program starts, before anything
+/// uses the pool. `RAYON_NUM_THREADS` still sets another size.
+///
+/// A picture is cut into far more pieces than there are cores, and every
+/// worker is woken for each picture, 60 times a second, to look for a
+/// piece: with a worker a core, most of what a many-core computer spends
+/// is that looking. Measured on a 24-core Windows computer through an
+/// 11-hour show day, Graphics averaged 374% of a core with 24 workers and
+/// 153% with 6, and skipped fewer pictures; a Display showing it, 368%
+/// and 214%. Player, coding 1080p film under stress, skipped twice the
+/// pictures with 6 workers that it did with 24, and a third more with 8,
+/// for a quarter less processor time.
+pub fn limit_workers() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(WORKERS, |n| n.get());
+    // An error is the pool having been made already: it stays as it is.
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(cores.min(WORKERS)).build_global();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

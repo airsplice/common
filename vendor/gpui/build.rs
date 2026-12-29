@@ -337,6 +337,11 @@ mod windows {
             "underline",
             "monochrome_sprite",
             "polychrome_sprite",
+            "surface",
+            "surface_rgb",
+            "upscale_to_rgb",
+            "upscale_easu",
+            "upscale_rcas",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

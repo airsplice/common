@@ -13,7 +13,7 @@ pub enum SurfaceSource {
     #[cfg(target_os = "macos")]
     Surface(CVPixelBuffer),
     /// An 8-bit 4:2:0 picture the GPU converts to RGB while drawing.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     Yuv(std::sync::Arc<YuvImage>),
 }
 
@@ -21,7 +21,7 @@ pub enum SurfaceSource {
 /// costs no CPU conversion: either 8-bit planes uploaded at 12 bits per
 /// pixel, not 32, or the Raspberry Pi HEVC decoder's own buffers, which
 /// the GPU reads in place.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub struct YuvImage {
     pub(crate) id: u64,
     pub(crate) width: u32,
@@ -34,7 +34,7 @@ pub struct YuvImage {
 /// Asked, as a picture is drawn larger than it is, whether to upscale it
 /// on the GPU (AMD FSR 1: edge-adaptive upsampling, then sharpening) and
 /// told what happened.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub trait Upscale: Send + Sync {
     /// The GPU time one picture's upscaling may take, or `None` not to
     /// upscale.
@@ -44,7 +44,7 @@ pub trait Upscale: Send + Sync {
 }
 
 /// What drawing a picture did about upscaling.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpscaleReport {
     /// Drawn at (close to) its own size or smaller.
@@ -63,15 +63,15 @@ pub enum UpscaleReport {
 /// Upscaling beyond this per axis is left to bilinear scaling: spatial
 /// upscalers reconstruct edges well up to about 2x and only add cost
 /// beyond it.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub const UPSCALE_MAX_FACTOR: f64 = 2.0;
 /// Below this gain the result is indistinguishable from bilinear scaling.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub const UPSCALE_MIN_GAIN: f64 = 1.1;
 
 /// The size to upscale a `src` picture to so it fills (but does not exceed)
 /// `limit`, keeping its shape; `None` when that would gain too little.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub fn upscale_target(src: (u32, u32), limit: (u32, u32)) -> Option<(u32, u32)> {
     if src.0 == 0 || src.1 == 0 || limit.0 == 0 || limit.1 == 0 {
         return None;
@@ -85,11 +85,11 @@ pub fn upscale_target(src: (u32, u32), limit: (u32, u32)) -> Option<(u32, u32)> 
 }
 
 /// The bytes of one plane, kept by whatever owns them.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub type PlaneBytes = Box<dyn AsRef<[u8]> + Send + Sync>;
 
 /// Where a `YuvImage`'s samples are.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub enum YuvPlanes {
     /// 8-bit, rows packed: luma, then a Cb, Cr pair for each 2x2 block.
     Nv12 {
@@ -98,6 +98,7 @@ pub enum YuvPlanes {
         /// Cb, Cr pairs, one per 2x2 block.
         cb_cr: PlaneBytes,
     },
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     /// The Raspberry Pi HEVC decoder's layouts in dma-bufs: each plane cut
     /// into 128-byte-wide columns of `column_height` rows (half that for
     /// chroma, whose Cb, Cr samples alternate). 8-bit: a byte per sample.
@@ -130,7 +131,7 @@ pub struct DmaPlane {
     pub key: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl YuvImage {
     /// `y` holds `width * height` luma bytes and `cb_cr` the Cb, Cr pairs
     /// for each 2x2 block (rows of `width.div_ceil(2)` pairs,
@@ -155,6 +156,7 @@ impl YuvImage {
         Self::with_planes(width, height, YuvPlanes::Nv12 { y: Box::new(y), cb_cr: Box::new(cb_cr) }, matrix)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     /// A picture in the Raspberry Pi HEVC decoder's buffers (see
     /// `YuvPlanes::Col128`), read in place; `matrix` as for `new`.
     pub fn col128(
@@ -211,24 +213,24 @@ impl YuvImage {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl PartialEq for YuvImage {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl Eq for YuvImage {}
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl std::fmt::Debug for YuvImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "YuvImage({}, {}x{})", self.id, self.width, self.height)
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 impl From<std::sync::Arc<YuvImage>> for SurfaceSource {
     fn from(value: std::sync::Arc<YuvImage>) -> Self {
         SurfaceSource::Yuv(value)
@@ -320,7 +322,7 @@ impl Element for Surface {
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
             }
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
             SurfaceSource::Yuv(image) => {
                 let size = crate::size(image.width.into(), image.height.into());
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
