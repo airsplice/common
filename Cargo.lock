@@ -92,6 +92,7 @@ dependencies = [
  "log",
  "mdns-sd",
  "rayon",
+ "socket2",
 ]
 
 [[package]]
