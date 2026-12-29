@@ -1180,3 +1180,81 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces: an 8-bit 4:2:0 picture (video), converted to RGB here
+**
+*/
+
+struct SurfaceSprite {
+    Bounds bounds;
+    Bounds content_mask;
+    // Columns mapping (Y, Cb, Cr, 1) to (R, G, B, opacity).
+    float4x4 ycbcr_to_rgb;
+};
+
+struct SurfaceVertexOutput {
+    nointerpolation uint sprite_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float2 texture_position: POSITION;
+    float4 clip_distance: SV_ClipDistance;
+};
+
+struct SurfaceFragmentInput {
+    nointerpolation uint sprite_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float2 texture_position: POSITION;
+};
+
+StructuredBuffer<SurfaceSprite> surfaces: register(t1);
+Texture2D<float4> t_cb_cr: register(t2);
+
+SurfaceVertexOutput surface_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    SurfaceSprite sprite = surfaces[sprite_id];
+
+    SurfaceVertexOutput output;
+    output.position = to_device_position(unit_vertex, sprite.bounds);
+    output.texture_position = unit_vertex;
+    output.sprite_id = sprite_id;
+    output.clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
+    return output;
+}
+
+// The luma is in the sprite texture's slot. The sampler wraps, so a tap is
+// kept half a texel inside the picture.
+float4 sample_y_cb_cr(float2 at, float2 size) {
+    float2 inside = clamp(at, 0.5 / size, 1.0 - 0.5 / size);
+    float2 half_size = ceil(0.5 * size);
+    float2 inside_chroma = clamp(at, 0.5 / half_size, 1.0 - 0.5 / half_size);
+    return float4(
+        t_sprite.SampleLevel(s_sprite, inside, 0.0).r,
+        t_cb_cr.SampleLevel(s_sprite, inside_chroma, 0.0).rg,
+        1.0);
+}
+
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    SurfaceSprite sprite = surfaces[input.sprite_id];
+    float2 at = input.texture_position;
+    float2 size;
+    t_sprite.GetDimensions(size.x, size.y);
+    // How far the picture moves per screen pixel. Shrunk more than 2x, one
+    // bilinear tap would skip texels (aliasing), so four taps a quarter of
+    // that apart average a box of them instead.
+    float2 step = fwidth(at);
+    float2 texels = step * size;
+
+    float4 y_cb_cr = sample_y_cb_cr(at, size);
+    if (max(texels.x, texels.y) > 2.0) {
+        float2 q = 0.25 * step;
+        y_cb_cr = 0.25 * (sample_y_cb_cr(at + float2(-q.x, -q.y), size)
+            + sample_y_cb_cr(at + float2(q.x, -q.y), size)
+            + sample_y_cb_cr(at + float2(-q.x, q.y), size)
+            + sample_y_cb_cr(at + q, size));
+    }
+
+    // The matrix's alpha term carries the element's opacity.
+    float4 color = mul(sprite.ycbcr_to_rgb, y_cb_cr);
+    return float4(saturate(color.rgb), color.a);
+}

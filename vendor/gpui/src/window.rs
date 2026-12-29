@@ -3198,7 +3198,7 @@ impl Window {
     /// the current z-index; the GPU converts it to RGB as it draws.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     pub fn paint_yuv(&mut self, bounds: Bounds<Pixels>, yuv: Arc<crate::YuvImage>) {
         use crate::PaintSurface;
 

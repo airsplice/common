@@ -45,6 +45,62 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
+    /// The textures of the pictures (video) drawn, in the order they are
+    /// drawn in a frame, kept across frames.
+    surface_textures: Vec<SurfaceTextures>,
+    /// How many pictures this frame has drawn so far.
+    surfaces_drawn: usize,
+}
+
+/// The textures holding one `YuvImage`: a new picture of the same size is
+/// written into them, and a picture drawn again is not written again.
+struct SurfaceTextures {
+    /// The picture they hold.
+    source: u64,
+    width: u32,
+    height: u32,
+    y: ID3D11Texture2D,
+    cb_cr: ID3D11Texture2D,
+    y_view: [Option<ID3D11ShaderResourceView>; 1],
+    cb_cr_view: [Option<ID3D11ShaderResourceView>; 1],
+}
+
+impl SurfaceTextures {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let texture = |width: u32, height: u32, format: DXGI_FORMAT| -> Result<_> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+            let texture = texture.context("no texture for a picture")?;
+            let mut view = None;
+            unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }?;
+            Ok((texture, [view]))
+        };
+        let (y, y_view) = texture(width, height, DXGI_FORMAT_R8_UNORM)?;
+        let (cb_cr, cb_cr_view) = texture(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R8G8_UNORM)?;
+        Ok(Self { source: 0, width, height, y, cb_cr, y_view, cb_cr_view })
+    }
+}
+
+/// One picture (video) to draw, as the shader reads it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SurfaceSprite {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
+    /// Columns mapping (Y, Cb, Cr, 1) to (R, G, B, opacity).
+    ycbcr_to_rgb: [[f32; 4]; 4],
 }
 
 /// Direct3D objects
@@ -83,6 +139,7 @@ struct DirectXRenderPipelines {
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: PipelineState<SurfaceSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -164,6 +221,8 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             font_info: Self::get_font_info(),
+            surface_textures: Vec::new(),
+            surfaces_drawn: 0,
         })
     }
 
@@ -233,6 +292,7 @@ impl DirectXRenderer {
                 .log_err();
 
             ManuallyDrop::drop(&mut self.resources);
+            self.surface_textures.clear();
             self.devices.device_context.OMSetRenderTargets(None, None);
             self.devices.device_context.ClearState();
             self.devices.device_context.Flush();
@@ -285,6 +345,7 @@ impl DirectXRenderer {
 
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
         self.pre_draw()?;
+        self.surfaces_drawn = 0;
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
@@ -312,6 +373,8 @@ impl DirectXRenderer {
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),))?;
         }
+        // Textures of pictures no longer drawn are let go.
+        self.surface_textures.truncate(self.surfaces_drawn);
         self.present()
     }
 
@@ -569,9 +632,44 @@ impl DirectXRenderer {
         )
     }
 
+    /// Each picture's planes go into two textures of its own (12 bits a
+    /// pixel, not 32) and the shader converts them to RGB.
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+        for surface in surfaces {
+            let yuv = &surface.yuv;
+            let YuvPlanes::Nv12 { y, cb_cr } = yuv.planes();
+            let (width, height) = (yuv.width(), yuv.height());
+            let slot = self.surfaces_drawn;
+            self.surfaces_drawn += 1;
+            if self.surface_textures.get(slot).is_none_or(|t| (t.width, t.height) != (width, height)) {
+                let textures = SurfaceTextures::new(&self.devices.device, width, height)?;
+                self.surface_textures.truncate(slot);
+                self.surface_textures.push(textures);
+            }
+            let textures = &mut self.surface_textures[slot];
+            if textures.source != yuv.id {
+                unsafe {
+                    let context = &self.devices.device_context;
+                    context.UpdateSubresource(&textures.y, 0, None, (**y).as_ref().as_ptr().cast(), width, 0);
+                    context.UpdateSubresource(&textures.cb_cr, 0, None, (**cb_cr).as_ref().as_ptr().cast(), width.div_ceil(2) * 2, 0);
+                }
+                textures.source = yuv.id;
+            }
+            let sprite = SurfaceSprite {
+                bounds: surface.bounds,
+                content_mask: surface.content_mask.bounds,
+                ycbcr_to_rgb: surface.matrix,
+            };
+            self.pipelines.surfaces.update_buffer(&self.devices.device, &self.devices.device_context, &[sprite])?;
+            unsafe { self.devices.device_context.PSSetShaderResources(2, Some(&textures.cb_cr_view)) };
+            self.pipelines.surfaces.draw_with_texture(
+                &self.devices.device_context,
+                &textures.y_view,
+                &self.resources.viewport,
+                &self.globals.global_params_buffer,
+                &self.globals.sampler,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -775,7 +873,16 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
 
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            1,
+            create_blend_state(device)?,
+        )?;
+
         Ok(Self {
+            surfaces,
             shadow_pipeline,
             quad_pipeline,
             path_rasterization_pipeline,
@@ -1409,6 +1516,7 @@ pub(crate) mod shader_resources {
         PathSprite,
         MonochromeSprite,
         PolychromeSprite,
+        Surface,
         EmojiRasterization,
     }
 
@@ -1478,6 +1586,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::Surface => match target {
+                    ShaderTarget::Vertex => SURFACE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SURFACE_FRAGMENT_BYTES,
                 },
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
@@ -1614,6 +1726,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::PathSprite => "path_sprite",
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::Surface => "surface",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }
