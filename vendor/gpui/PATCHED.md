@@ -48,6 +48,17 @@ Changed files:
   current compiler asks for. As a path dependency this crate is checked
   with the workspace's warnings-as-errors, which a registry crate never is.
 
+On Windows:
+
+- `src/platform/windows/directx_renderer.rs`, `shaders.hlsl`: the Direct3D
+  renderer draws a `YuvImage` too (8-bit planes only, no upscaling): its
+  planes go into two textures kept across frames, and the `surface`
+  shader converts them. Upstream's `draw_surfaces` there draws nothing.
+- `build.rs`, `directx_renderer.rs`: built for Windows on another system,
+  where there is no `fxc.exe`, the shaders' source is carried in the
+  program and compiled when it starts (`cfg(shaders_at_startup)`), and
+  the manifest is linked in without Microsoft's resource compiler.
+
 Left out: `examples/image/black-cat-typing.gif` (4 MB), which only two of
 upstream's examples load.
 
