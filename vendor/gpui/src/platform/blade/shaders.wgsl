@@ -1202,8 +1202,26 @@ struct PolychromeSprite {
     content_mask: Bounds,
     corner_radii: Corners,
     tile: AtlasTile,
+    // The rows of a warp; all zero for a sprite drawn square in its bounds.
+    warp_u: vec4<f32>,
+    warp_v: vec4<f32>,
+    warp_w: vec4<f32>,
 }
 var<storage, read> b_poly_sprites: array<PolychromeSprite>;
+
+// Where the pixel at `position` falls in a picture drawn out of square: how
+// far across and down it, 0 to 1, and how much of the pixel the picture
+// covers there, which fades over one pixel at the picture's edges and is
+// nothing outside it or behind it.
+fn warp_position(position: vec2<f32>, u: vec4<f32>, v: vec4<f32>, w: vec4<f32>) -> vec3<f32> {
+    let at = vec3<f32>(position, 1.0);
+    let depth = dot(w.xyz, at);
+    let in_front = depth > 1e-6;
+    let across = vec2<f32>(dot(u.xyz, at), dot(v.xyz, at)) / select(1.0, depth, in_front);
+    let edge = min(across, vec2<f32>(1.0) - across) / max(fwidth(across), vec2<f32>(1e-6));
+    let cover = saturate(min(edge.x, edge.y) + 0.5);
+    return vec3<f32>(across, select(0.0, cover, in_front));
+}
 
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
@@ -1227,13 +1245,20 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
+    let sprite = b_poly_sprites[input.sprite_id];
+    // Warped, the tile is sampled where the warp says, half a texel inside
+    // it so that nothing of the atlas around it shows.
+    let warped = any(sprite.warp_w != vec4<f32>(0.0));
+    let warp = warp_position(input.position.xy, sprite.warp_u, sprite.warp_v, sprite.warp_w);
+    let tile_size = vec2<f32>(sprite.tile.bounds.size);
+    let in_tile = clamp(warp.xy * tile_size, vec2<f32>(0.5), tile_size - vec2<f32>(0.5));
+    let warped_position = (vec2<f32>(sprite.tile.bounds.origin) + in_tile) / vec2<f32>(textureDimensions(t_sprite, 0));
+    let sample = textureSample(t_sprite, s_sprite, select(input.tile_position, warped_position, warped));
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
-    let sprite = b_poly_sprites[input.sprite_id];
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     var color = sample;
@@ -1241,7 +1266,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = vec4<f32>(vec3<f32>(grayscale), sample.a);
     }
-    return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+    return blend_color(color, sprite.opacity * select(saturate(0.5 - distance), warp.z, warped));
 }
 
 // --- surfaces --- //
@@ -1251,6 +1276,10 @@ struct SurfaceParams {
     content_mask: Bounds,
     // Columns mapping (Y, Cb, Cr, 1) to (R, G, B, opacity).
     ycbcr_to_rgb: mat4x4<f32>,
+    // The rows of a warp; all zero for a picture drawn square in its bounds.
+    warp_u: vec4<f32>,
+    warp_v: vec4<f32>,
+    warp_w: vec4<f32>,
 }
 
 var<uniform> surface_locals: SurfaceParams;
@@ -1291,7 +1320,9 @@ fn sample_y_cb_cr(at: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let at = input.texture_position;
+    let warped = any(surface_locals.warp_w != vec4<f32>(0.0));
+    let warp = warp_position(input.position.xy, surface_locals.warp_u, surface_locals.warp_v, surface_locals.warp_w);
+    let at = select(input.texture_position, clamp(warp.xy, vec2<f32>(0.0), vec2<f32>(1.0)), warped);
     // How far the picture moves per screen pixel. Shrunk more than 2x, one
     // bilinear tap would skip texels (aliasing), so four taps a quarter of
     // that apart average a box of them instead.
@@ -1313,7 +1344,7 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     // The matrix's alpha term carries the element's opacity.
     let color = surface_locals.ycbcr_to_rgb * y_cb_cr;
-    return blend_color(vec4<f32>(color.rgb, 1.0), color.a);
+    return blend_color(vec4<f32>(color.rgb, 1.0), color.a * select(1.0, warp.z, warped));
 }
 
 // A picture already in RGB (upscaled), drawn at the element's opacity.
@@ -1321,12 +1352,15 @@ var t_rgb: texture_2d<f32>;
 
 @fragment
 fn fs_surface_rgb(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let color = textureSampleLevel(t_rgb, s_surface, input.texture_position, 0.0).rgb;
+    let warped = any(surface_locals.warp_w != vec4<f32>(0.0));
+    let warp = warp_position(input.position.xy, surface_locals.warp_u, surface_locals.warp_v, surface_locals.warp_w);
+    let at = select(input.texture_position, clamp(warp.xy, vec2<f32>(0.0), vec2<f32>(1.0)), warped);
+    let color = textureSampleLevel(t_rgb, s_surface, at, 0.0).rgb;
     // Alpha clip after sampling.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
-    return blend_color(vec4<f32>(color, 1.0), surface_locals.ycbcr_to_rgb[3][3]);
+    return blend_color(vec4<f32>(color, 1.0), surface_locals.ycbcr_to_rgb[3][3] * select(1.0, warp.z, warped));
 }
 
 // --- untiling --- //

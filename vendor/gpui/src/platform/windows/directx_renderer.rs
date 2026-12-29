@@ -248,6 +248,8 @@ struct SurfaceSprite {
     content_mask: Bounds<ScaledPixels>,
     /// Columns mapping (Y, Cb, Cr, 1) to (R, G, B, opacity).
     ycbcr_to_rgb: [[f32; 4]; 4],
+    /// The rows of a `Warp`; all zero for a picture drawn square.
+    warp: [[f32; 4]; 3],
 }
 
 /// Direct3D objects
@@ -817,6 +819,7 @@ impl DirectXRenderer {
                 bounds: surface.bounds,
                 content_mask: surface.content_mask.bounds,
                 ycbcr_to_rgb: surface.matrix,
+                warp: surface.warp,
             };
             let (pipeline, picture) = match textures.upscaled.as_ref().filter(|_| upscaled) {
                 Some(up) => (&mut self.pipelines.surface_rgb, &up.out.view),

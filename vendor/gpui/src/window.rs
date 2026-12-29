@@ -3054,6 +3054,9 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
+                warp_u: [0.0; 4],
+                warp_v: [0.0; 4],
+                warp_w: [0.0; 4],
             });
         }
         Ok(())
@@ -3134,6 +3137,33 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_as(bounds, corner_radii, data, frame_index, grayscale, None)
+    }
+
+    /// Paint an image out of square: within `bounds`, each point shows
+    /// the part of the image `warp` gives for it, and nothing where that
+    /// is outside the image. `bounds` need only hold all of it.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_image_warped(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        warp: crate::Warp,
+    ) -> Result<()> {
+        self.paint_image_as(bounds, Corners::default(), data, frame_index, false, Some(warp))
+    }
+
+    fn paint_image_as(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        warp: Option<crate::Warp>,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -3158,6 +3188,7 @@ impl Window {
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
+        let [warp_u, warp_v, warp_w] = warp.map_or([[0.0; 4]; 3], |w| w.rows(scale_factor));
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
@@ -3170,6 +3201,9 @@ impl Window {
             corner_radii,
             tile,
             opacity,
+            warp_u,
+            warp_v,
+            warp_w,
         });
         Ok(())
     }
@@ -3200,6 +3234,20 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     pub fn paint_yuv(&mut self, bounds: Bounds<Pixels>, yuv: Arc<crate::YuvImage>) {
+        self.paint_yuv_as(bounds, yuv, None)
+    }
+
+    /// Paint an 8-bit 4:2:0 picture out of square, as
+    /// [`Self::paint_image_warped`] does an image.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
+    pub fn paint_yuv_warped(&mut self, bounds: Bounds<Pixels>, yuv: Arc<crate::YuvImage>, warp: crate::Warp) {
+        self.paint_yuv_as(bounds, yuv, Some(warp))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
+    fn paint_yuv_as(&mut self, bounds: Bounds<Pixels>, yuv: Arc<crate::YuvImage>, warp: Option<crate::Warp>) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -3219,6 +3267,7 @@ impl Window {
             content_mask,
             yuv,
             matrix,
+            warp: warp.map_or([[0.0; 4]; 3], |w| w.rows(scale_factor)),
         });
     }
 

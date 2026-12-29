@@ -702,8 +702,35 @@ fragment float4 polychrome_sprite_fragment(
   PolychromeSprite sprite = sprites[input.sprite_id];
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 sample =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  // A sprite drawn out of square: where this pixel falls in it, how far
+  // across and down, 0 to 1, and how much of the pixel it covers there,
+  // which fades over one pixel at its edges and is nothing outside it or
+  // behind it. The rows are all zero for a sprite drawn square.
+  float3 warp_u = float3(sprite.warp_u[0], sprite.warp_u[1], sprite.warp_u[2]);
+  float3 warp_v = float3(sprite.warp_v[0], sprite.warp_v[1], sprite.warp_v[2]);
+  float3 warp_w = float3(sprite.warp_w[0], sprite.warp_w[1], sprite.warp_w[2]);
+  bool warped = any(warp_w != float3(0.));
+  float3 at = float3(input.position.xy, 1.);
+  float depth = dot(warp_w, at);
+  bool in_front = depth > 1e-6;
+  float2 across =
+      float2(dot(warp_u, at), dot(warp_v, at)) / (in_front ? depth : 1.);
+  float2 edge =
+      min(across, float2(1.) - across) / max(fwidth(across), float2(1e-6));
+  float cover = in_front ? saturate(min(edge.x, edge.y) + 0.5) : 0.;
+  // The tile is sampled half a texel inside itself, so that nothing of the
+  // atlas around it shows.
+  float2 tile_origin =
+      float2(sprite.tile.bounds.origin.x, sprite.tile.bounds.origin.y);
+  float2 tile_size =
+      float2(sprite.tile.bounds.size.width, sprite.tile.bounds.size.height);
+  float2 in_tile =
+      clamp(across * tile_size, float2(0.5), tile_size - float2(0.5));
+  float2 warped_position =
+      (tile_origin + in_tile) / float2((float)atlas_texture.get_width(),
+                                       (float)atlas_texture.get_height());
+  float4 sample = atlas_texture.sample(
+      atlas_texture_sampler, warped ? warped_position : input.tile_position);
   float distance =
       quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
@@ -714,7 +741,7 @@ fragment float4 polychrome_sprite_fragment(
     color.g = grayscale;
     color.b = grayscale;
   }
-  color.a *= sprite.opacity * saturate(0.5 - distance);
+  color.a *= sprite.opacity * (warped ? cover : saturate(0.5 - distance));
   return color;
 }
 

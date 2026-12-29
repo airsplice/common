@@ -47,6 +47,8 @@ struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
     ycbcr_to_rgb: [[f32; 4]; 4],
+    /// The rows of a `Warp`; all zero for a picture drawn square.
+    warp: [[f32; 4]; 3],
 }
 
 /// Full-range BT.601, what CoreVideo surfaces carry: columns mapping
@@ -1468,6 +1470,7 @@ impl BladeRenderer {
                             bounds: surface.bounds.into(),
                             content_mask: surface.content_mask.bounds.into(),
                             ycbcr_to_rgb: surface.matrix,
+                            warp: surface.warp,
                         };
                         match t.upscaled.as_ref().filter(|_| t.draw_upscaled) {
                             Some(up) => {
@@ -1580,6 +1583,7 @@ impl BladeRenderer {
                                         bounds: surface.bounds.into(),
                                         content_mask: surface.content_mask.bounds.into(),
                                         ycbcr_to_rgb: FULL_RANGE_BT601,
+                                        warp: [[0.0; 4]; 3],
                                     },
                                     t_y,
                                     t_cb_cr,

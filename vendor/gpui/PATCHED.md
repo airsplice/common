@@ -60,6 +60,14 @@ On Windows:
   where there is no `fxc.exe`, the shaders' source is carried in the
   program and compiled when it starts (`cfg(shaders_at_startup)`), and
   the manifest is linked in without Microsoft's resource compiler.
+- `scene.rs`, `window.rs`, and the sprite and surface shaders of all
+  three renderers: `Window::paint_image_warped` and `paint_yuv_warped`
+  draw a picture through a `Warp`, a projective map from a point of the
+  window to a point of the picture, so it can be turned, mirrored,
+  stretched or drawn onto any four corners (airsplice-display's output
+  adjustment). The fragment shaders find the picture's point per pixel,
+  fade its edges over a pixel and draw nothing outside it. A sprite or a
+  surface whose warp is all zero is drawn as upstream draws it.
 
 Left out: `examples/image/black-cat-typing.gif` (4 MB), which only two of
 upstream's examples load.
