@@ -1134,7 +1134,25 @@ struct PolychromeSprite {
     Bounds content_mask;
     Corners corner_radii;
     AtlasTile tile;
+    // The rows of a warp; all zero for a sprite drawn square in its bounds.
+    float4 warp_u;
+    float4 warp_v;
+    float4 warp_w;
 };
+
+// Where the pixel at `position` falls in a picture drawn out of square: how
+// far across and down it, 0 to 1, and how much of the pixel the picture
+// covers there, which fades over one pixel at the picture's edges and is
+// nothing outside it or behind it.
+float3 warp_position(float2 position, float4 u, float4 v, float4 w) {
+    float3 at = float3(position, 1.0);
+    float depth = dot(w.xyz, at);
+    bool in_front = depth > 1e-6;
+    float2 across = float2(dot(u.xyz, at), dot(v.xyz, at)) / (in_front ? depth : 1.0);
+    float2 edge = min(across, 1.0 - across) / max(fwidth(across), 1e-6);
+    float cover = saturate(min(edge.x, edge.y) + 0.5);
+    return float3(across, in_front ? cover : 0.0);
+}
 
 struct PolychromeSpriteVertexOutput {
     nointerpolation uint sprite_id: TEXCOORD0;
@@ -1169,7 +1187,16 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    // Warped, the tile is sampled where the warp says, half a texel inside
+    // it so that nothing of the atlas around it shows.
+    bool warped = any(sprite.warp_w != 0.0);
+    float3 warp = warp_position(input.position.xy, sprite.warp_u, sprite.warp_v, sprite.warp_w);
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 tile_size = float2(sprite.tile.bounds.size);
+    float2 in_tile = clamp(warp.xy * tile_size, 0.5, tile_size - 0.5);
+    float2 warped_position = (float2(sprite.tile.bounds.origin) + in_tile) / atlas_size;
+    float4 sample = t_sprite.Sample(s_sprite, warped ? warped_position : input.tile_position);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;
@@ -1177,7 +1204,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance);
+    color.a *= sprite.opacity * (warped ? warp.z : saturate(0.5 - distance));
     return color;
 }
 
@@ -1192,6 +1219,10 @@ struct SurfaceSprite {
     Bounds content_mask;
     // Columns mapping (Y, Cb, Cr, 1) to (R, G, B, opacity).
     float4x4 ycbcr_to_rgb;
+    // The rows of a warp; all zero for a picture drawn square in its bounds.
+    float4 warp_u;
+    float4 warp_v;
+    float4 warp_w;
 };
 
 struct SurfaceVertexOutput {
@@ -1236,7 +1267,9 @@ float4 sample_y_cb_cr(float2 at, float2 size) {
 
 float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
     SurfaceSprite sprite = surfaces[input.sprite_id];
-    float2 at = input.texture_position;
+    bool warped = any(sprite.warp_w != 0.0);
+    float3 warp = warp_position(input.position.xy, sprite.warp_u, sprite.warp_v, sprite.warp_w);
+    float2 at = warped ? saturate(warp.xy) : input.texture_position;
     float width, height;
     t_sprite.GetDimensions(width, height);
     float2 size = float2(width, height);
@@ -1257,7 +1290,7 @@ float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
 
     // The matrix's alpha term carries the element's opacity.
     float4 color = mul(sprite.ycbcr_to_rgb, y_cb_cr);
-    return float4(saturate(color.rgb), color.a);
+    return float4(saturate(color.rgb), color.a * (warped ? warp.z : 1.0));
 }
 
 // A picture already in RGB (upscaled), drawn at the element's opacity.
@@ -1270,8 +1303,10 @@ float4 surface_rgb_fragment(SurfaceFragmentInput input): SV_Target {
     float width, height;
     t_sprite.GetDimensions(width, height);
     float2 size = float2(width, height);
-    float2 at = clamp(input.texture_position, 0.5 / size, 1.0 - 0.5 / size);
-    return float4(t_sprite.SampleLevel(s_sprite, at, 0.0).rgb, sprite.ycbcr_to_rgb[3][3]);
+    bool warped = any(sprite.warp_w != 0.0);
+    float3 warp = warp_position(input.position.xy, sprite.warp_u, sprite.warp_v, sprite.warp_w);
+    float2 at = clamp(warped ? warp.xy : input.texture_position, 0.5 / size, 1.0 - 0.5 / size);
+    return float4(t_sprite.SampleLevel(s_sprite, at, 0.0).rgb, sprite.ycbcr_to_rgb[3][3] * (warped ? warp.z : 1.0));
 }
 
 /*

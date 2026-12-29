@@ -645,6 +645,35 @@ pub(crate) struct PolychromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub tile: AtlasTile,
+    /// The rows of a [`Warp`] in scaled pixels, each padded to four; all
+    /// zero for a sprite drawn square in its bounds.
+    pub warp_u: [f32; 4],
+    pub warp_v: [f32; 4],
+    pub warp_w: [f32; 4],
+}
+
+/// Where each point of a window falls in a picture drawn out of square
+/// (rotated, mirrored, stretched, or with its corners pulled about): for
+/// the point (x, y) in pixels, `u·(x, y, 1) / w·(x, y, 1)` is how far
+/// across the picture it is and `v·(x, y, 1) / w·(x, y, 1)` how far down,
+/// each from 0 to 1. Points that land outside that are not drawn, nor are
+/// those where `w·(x, y, 1)` is not positive. The inverse, that is, of the
+/// projective map that takes the picture's unit square to where it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Warp {
+    /// How far across.
+    pub u: [f32; 3],
+    /// How far down.
+    pub v: [f32; 3],
+    /// What both are divided by.
+    pub w: [f32; 3],
+}
+
+impl Warp {
+    /// The rows for points in scaled pixels, as the renderers take them.
+    pub(crate) fn rows(&self, scale_factor: f32) -> [[f32; 4]; 3] {
+        [self.u, self.v, self.w].map(|[x, y, one]| [x / scale_factor, y / scale_factor, one, 0.0])
+    }
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -665,6 +694,10 @@ pub(crate) struct PaintSurface {
     /// The picture's matrix with the element's opacity as its alpha term.
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     pub matrix: [[f32; 4]; 4],
+    /// The rows of a [`Warp`] in scaled pixels; all zero for a picture
+    /// drawn square in its bounds.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
+    pub warp: [[f32; 4]; 3],
 }
 
 impl From<PaintSurface> for Primitive {
